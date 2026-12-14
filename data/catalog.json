@@ -1,0 +1,338 @@
+[
+  {
+    "sku": "mugs",
+    "name": "Ceramic mugs",
+    "priceCents": 2200,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "carafe",
+    "name": "Glass carafe",
+    "priceCents": 1900,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "walnut-board",
+    "name": "Walnut chopping board",
+    "priceCents": 2900,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "dinner-plates",
+    "name": "Stoneware plates",
+    "priceCents": 2400,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "cutlery",
+    "name": "Steel cutlery",
+    "priceCents": 1700,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "brass-lamp",
+    "name": "Brass LED desk lamp",
+    "priceCents": 5900,
+    "category": "Lighting",
+    "inStock": true
+  },
+  {
+    "sku": "lantern-lamp",
+    "name": "Paper lantern lamp",
+    "priceCents": 3900,
+    "category": "Lighting",
+    "inStock": true
+  },
+  {
+    "sku": "linen-cushion",
+    "name": "Linen cushion",
+    "priceCents": 2200,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "wool-throw",
+    "name": "Wool throw",
+    "priceCents": 5500,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "candle",
+    "name": "Cedar candle",
+    "priceCents": 1400,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "vase-01",
+    "name": "Ceramic vase",
+    "priceCents": 3200,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "notebooks",
+    "name": "Linen notebook",
+    "priceCents": 1200,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "brass-pen",
+    "name": "Brass pen",
+    "priceCents": 900,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "baskets",
+    "name": "Woven baskets",
+    "priceCents": 3400,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "planters",
+    "name": "Terracotta planters",
+    "priceCents": 1600,
+    "category": "Garden",
+    "inStock": true
+  },
+  {
+    "sku": "watering-can",
+    "name": "Steel watering can",
+    "priceCents": 1900,
+    "category": "Garden",
+    "inStock": true
+  },
+  {
+    "sku": "waffle-towels",
+    "name": "Cotton waffle towels",
+    "priceCents": 2700,
+    "category": "Bathroom",
+    "inStock": false
+  },
+  {
+    "sku": "wine-glasses",
+    "name": "Wine glasses",
+    "priceCents": 2200,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "oak-side-table",
+    "name": "Oak side table",
+    "priceCents": 8900,
+    "category": "Furniture",
+    "inStock": true
+  },
+  {
+    "sku": "boucle-chair",
+    "name": "Boucle lounge chair",
+    "priceCents": 24900,
+    "category": "Furniture",
+    "inStock": true
+  },
+  {
+    "sku": "wall-shelf",
+    "name": "Oak wall shelf",
+    "priceCents": 4500,
+    "category": "Storage",
+    "inStock": true
+  },
+  {
+    "sku": "bath-stool",
+    "name": "Wooden bath stool",
+    "priceCents": 4900,
+    "category": "Bathroom",
+    "inStock": true
+  },
+  {
+    "sku": "diffuser",
+    "name": "Reed diffuser",
+    "priceCents": 1800,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "amber-vase",
+    "name": "Amber glass vase",
+    "priceCents": 2500,
+    "category": "Home",
+    "inStock": true
+  },
+  {
+    "sku": "bookends",
+    "name": "Stone bookends",
+    "priceCents": 2800,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "wireless-headphones",
+    "name": "Wireless headphones",
+    "priceCents": 6900,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "portable-speaker",
+    "name": "Portable Bluetooth speaker",
+    "priceCents": 3900,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "compact-keyboard",
+    "name": "Compact wireless keyboard",
+    "priceCents": 4900,
+    "category": "Electronics",
+    "inStock": false
+  },
+  {
+    "sku": "wireless-mouse",
+    "name": "Wireless mouse",
+    "priceCents": 1900,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "usb-c-hub",
+    "name": "USB-C hub",
+    "priceCents": 3500,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "wireless-charging-pad",
+    "name": "Wireless charging pad",
+    "priceCents": 2400,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "power-bank",
+    "name": "Travel power bank",
+    "priceCents": 2900,
+    "category": "Electronics",
+    "inStock": true
+  },
+  {
+    "sku": "phone-stand",
+    "name": "Aluminium phone stand",
+    "priceCents": 1500,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "desk-organizer",
+    "name": "Desk organizer",
+    "priceCents": 2300,
+    "category": "Storage",
+    "inStock": true
+  },
+  {
+    "sku": "laptop-sleeve",
+    "name": "Felt laptop sleeve",
+    "priceCents": 2600,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "canvas-tote",
+    "name": "Canvas tote bag",
+    "priceCents": 1400,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "compact-umbrella",
+    "name": "Compact umbrella",
+    "priceCents": 2100,
+    "category": "Accessories",
+    "inStock": true
+  },
+  {
+    "sku": "travel-mug",
+    "name": "Insulated travel mug",
+    "priceCents": 2400,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "coffee-grinder",
+    "name": "Manual coffee grinder",
+    "priceCents": 3900,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "pour-over-dripper",
+    "name": "Pour-over coffee dripper",
+    "priceCents": 1800,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "digital-coffee-scale",
+    "name": "Digital coffee scale",
+    "priceCents": 2900,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "gooseneck-kettle",
+    "name": "Gooseneck kettle",
+    "priceCents": 4500,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "tea-infuser",
+    "name": "Stainless steel tea infuser",
+    "priceCents": 900,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "glass-food-box",
+    "name": "Glass food container",
+    "priceCents": 1600,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "kitchen-timer",
+    "name": "Mechanical kitchen timer",
+    "priceCents": 1200,
+    "category": "Kitchen",
+    "inStock": true
+  },
+  {
+    "sku": "garden-gloves",
+    "name": "Cotton garden gloves",
+    "priceCents": 1100,
+    "category": "Garden",
+    "inStock": true
+  },
+  {
+    "sku": "pruning-shears",
+    "name": "Garden pruning shears",
+    "priceCents": 2200,
+    "category": "Garden",
+    "inStock": true
+  },
+  {
+    "sku": "yoga-mat",
+    "name": "Cork yoga mat",
+    "priceCents": 4200,
+    "category": "Wellness",
+    "inStock": false
+  }
+]

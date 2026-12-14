@@ -1,0 +1,56 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Stock {
+  sku       String @id
+  // A CHECK constraint (available >= 0) is added in the migration; Prisma cannot declare it.
+  available Int
+
+  @@map("stock")
+}
+
+enum ReservationStatus {
+  RESERVED
+  REJECTED
+  RELEASED
+  COMMITTED
+}
+
+model Reservation {
+  orderId   String            @id @map("order_id") @db.Uuid
+  status    ReservationStatus
+  items     Json
+  createdAt DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime          @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@map("reservation")
+}
+
+// Written in the same transaction as the business change; the relay publishes it to Kafka.
+model OutboxEvent {
+  seq         BigInt    @id @default(autoincrement())
+  id          String    @unique @db.Uuid
+  topic       String
+  payload     Json
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@map("outbox_event")
+}
+
+// One row per consumed message: a redelivered message finds its row and changes nothing.
+model InboxMessage {
+  consumer    String
+  messageId   String   @map("message_id") @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@id([consumer, messageId])
+  @@map("inbox_message")
+}

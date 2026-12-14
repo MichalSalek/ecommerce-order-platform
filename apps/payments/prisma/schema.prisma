@@ -1,0 +1,51 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentStatus {
+  SUCCEEDED
+  FAILED
+  REFUNDED
+  SKIPPED
+}
+
+// One row per order, whichever event arrives first: a charge, a decline, or a cancellation that
+// came before the charge (then SKIPPED, and a later reservation event is not charged).
+model Payment {
+  orderId     String        @id @map("order_id") @db.Uuid
+  paymentId   String?       @unique @map("payment_id") @db.Uuid
+  status      PaymentStatus
+  amountCents Int           @map("amount_cents")
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@map("payment")
+}
+
+// Written in the same transaction as the business change; the relay publishes it to Kafka.
+model OutboxEvent {
+  seq         BigInt    @id @default(autoincrement())
+  id          String    @unique @db.Uuid
+  topic       String
+  payload     Json
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@map("outbox_event")
+}
+
+// One row per consumed message: a redelivered message finds its row and changes nothing.
+model InboxMessage {
+  consumer    String
+  messageId   String   @map("message_id") @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@id([consumer, messageId])
+  @@map("inbox_message")
+}

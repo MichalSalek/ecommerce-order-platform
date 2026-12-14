@@ -1,0 +1,76 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Product {
+  sku        String @id
+  name       String
+  priceCents Int    @map("price_cents")
+
+  @@map("product")
+}
+
+enum OrderStatus {
+  PENDING
+  RESERVED
+  CONFIRMED
+  REJECTED
+  CANCELLED
+}
+
+model Order {
+  id             String      @id @db.Uuid
+  customerId     String      @map("customer_id")
+  idempotencyKey String      @map("idempotency_key")
+  requestHash    String      @map("request_hash")
+  status         OrderStatus
+  reason         String?
+  totalCents     Int         @map("total_cents")
+  expiresAt      DateTime    @map("expires_at") @db.Timestamptz(3)
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime    @default(now()) @map("updated_at") @db.Timestamptz(3)
+  items          OrderItem[]
+
+  @@unique([customerId, idempotencyKey])
+  @@index([status, expiresAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  orderId        String @map("order_id") @db.Uuid
+  sku            String
+  quantity       Int
+  unitPriceCents Int    @map("unit_price_cents")
+  order          Order  @relation(fields: [orderId], references: [id])
+
+  @@id([orderId, sku])
+  @@map("order_item")
+}
+
+// Written in the same transaction as the business change; the relay publishes it to Kafka.
+model OutboxEvent {
+  seq         BigInt    @id @default(autoincrement())
+  id          String    @unique @db.Uuid
+  topic       String
+  payload     Json
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@map("outbox_event")
+}
+
+// One row per consumed message: a redelivered message finds its row and changes nothing.
+model InboxMessage {
+  consumer    String
+  messageId   String   @map("message_id") @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@id([consumer, messageId])
+  @@map("inbox_message")
+}
