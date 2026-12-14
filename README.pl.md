@@ -2,6 +2,8 @@
 
 [English](README.md) | **Polski**
 
+> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Następne będą śledzenie, metryki i testy obciążeniowe, a potem API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
+
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
 To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://github.com/MichalSalek/ecommerce-agent-ai), które ma katalog i koszyk, ale nie ma składania zamówień, i korzysta z tych samych danych produktów. Nic tutaj nie działa na produkcji. Każde twierdzenie poniżej potwierdza test albo skrypt, który możesz uruchomić lokalnie w Docker Compose albo na lokalnym klastrze Kubernetes.

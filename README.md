@@ -2,6 +2,8 @@
 
 **English** | [Polski](README.pl.md)
 
+> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). Tracing, metrics and load tests come next, then a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
+
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
 I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every claim below is backed by a test or a script you can run, locally with Docker Compose or on a local Kubernetes cluster.
