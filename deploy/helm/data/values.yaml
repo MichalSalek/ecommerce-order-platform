@@ -1,0 +1,25 @@
+services: [orders, inventory, payments]
+
+kafka:
+  name: kafka
+  version: 4.4.0
+  metadataVersion: 4.4-IV2
+  # One combined controller and broker is enough for kind and CI; with 3 the topics get 3 replicas
+  # and min.insync.replicas 2, so a broker can be drained without losing writes.
+  replicas: 1
+  storage: 2Gi
+  partitions: 6
+  topics: [orders.events.v1, inventory.events.v1, payments.events.v1]
+  resources:
+    requests: { cpu: 250m, memory: 1Gi }
+    limits: { memory: 1Gi }
+  jvmOptions:
+    -Xms: 512m
+    -Xmx: 512m
+
+postgres:
+  instances: 1
+  storage: 1Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: order-platform
+description: The orders, inventory and payments services, their migrations and the HTTP gateway
+type: application
+version: 0.2.0
+appVersion: 0.2.0

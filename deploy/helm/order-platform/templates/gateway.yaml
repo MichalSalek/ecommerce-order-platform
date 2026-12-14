@@ -1,0 +1,66 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: order-platform
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+# kind has no load balancer, so the Envoy proxy is exposed on a fixed node port. Only the
+# control-plane node maps that port to the host, and the proxy runs on a worker, so traffic must
+# be allowed to hop nodes (externalTrafficPolicy Cluster instead of Envoy Gateway's Local).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: order-platform
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        externalTrafficPolicy: Cluster
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - port: 80
+                  nodePort: {{ .Values.gateway.nodePort }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: order-platform
+spec:
+  gatewayClassName: order-platform
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: order-platform
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+{{- range $name, $svc := .Values.services }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}
+spec:
+  parentRefs:
+    - name: order-platform
+  rules:
+    - matches:
+        {{- range $svc.paths }}
+        - path:
+            type: PathPrefix
+            value: {{ . }}
+        {{- end }}
+      backendRefs:
+        - name: {{ $name }}
+          port: {{ $svc.port }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,64 @@
+name: k8s
+
+# The whole platform on a kind cluster, built by the same Terraform as locally: operators, Kafka,
+# databases, migrations, services and the gateway, then the demo through the gateway, a rolling
+# upgrade and the demo again.
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/**
+      - packages/**
+      - deploy/**
+      - Dockerfile
+      - scripts/**
+      - .github/workflows/k8s.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KUBECONFIG: ${{ github.workspace }}/deploy/terraform/kind/kubeconfig
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: Install kind
+        run: |
+          curl -sSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
+          sudo install -m 0755 kind /usr/local/bin/kind
+      - name: Terraform format and validation
+        run: |
+          terraform -chdir=deploy/terraform/kind fmt -check -recursive
+          terraform -chdir=deploy/terraform/kind init -input=false
+          terraform -chdir=deploy/terraform/kind validate
+      - name: Create the cluster and deploy
+        run: scripts/k8s-up.sh
+      - name: Demo through the gateway
+        run: npm run k8s:demo
+      - name: Rolling upgrade (migrations run again as a pre-upgrade hook)
+        run: scripts/k8s-up.sh -var rollout=2
+      - name: Demo after the upgrade
+        run: npm run k8s:demo
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n shop get kafka,kafkatopic,clusters.postgresql.cnpg.io,gateway,httproute,jobs
+          kubectl get events -A --sort-by=.lastTimestamp | tail -60
+          for app in orders inventory payments; do kubectl -n shop logs -l app.kubernetes.io/name=$app --all-containers --tail=80 --prefix; done

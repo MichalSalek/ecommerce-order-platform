@@ -1,0 +1,17 @@
+{{- range $topic := .Values.kafka.topics }}
+{{- range $name := list $topic (printf "%s.dlq" $topic) }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: {{ $name | replace "." "-" }}
+  labels:
+    strimzi.io/cluster: {{ $.Values.kafka.name }}
+spec:
+  topicName: {{ $name }}
+  partitions: {{ $.Values.kafka.partitions }}
+  replicas: {{ include "data.rf" $ }}
+  config:
+    retention.ms: 604800000
+{{- end }}
+{{- end }}

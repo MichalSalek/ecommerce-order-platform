@@ -1,0 +1,45 @@
+{{- range $service := .Values.services }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $service }}-db
+spec:
+  instances: {{ $.Values.postgres.instances }}
+  storage:
+    size: {{ $.Values.postgres.storage }}
+  resources: {{- toYaml $.Values.postgres.resources | nindent 4 }}
+  # The operator writes the connection string into the Secret <service>-db-app (key "uri"),
+  # which is the service's DATABASE_URL.
+  bootstrap:
+    initdb:
+      database: {{ $service }}
+      owner: {{ $service }}
+---
+# Each database accepts connections only from its own service (and the migration Job, which
+# carries the same labels), its replicas and the operator. orders cannot read the payments data.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $service }}-db
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ $service }}-db
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $service }}
+      ports:
+        - port: 5432
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ $service }}-db
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+{{- end }}

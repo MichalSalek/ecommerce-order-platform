@@ -3,3 +3,7 @@ dist
 **/src/generated
 *.tsbuildinfo
 .env
+.terraform
+*.tfstate
+*.tfstate.*
+deploy/terraform/kind/kubeconfig

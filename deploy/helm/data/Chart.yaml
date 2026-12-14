@@ -1,0 +1,6 @@
+apiVersion: v2
+name: order-platform-data
+description: Kafka (Strimzi) and one PostgreSQL cluster per service (CloudNativePG) for the order platform
+type: application
+version: 0.2.0
+appVersion: 0.2.0

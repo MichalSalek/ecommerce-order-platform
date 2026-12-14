@@ -1,10 +1,12 @@
-// Walks the running stack (docker compose up) through the saga's outcomes and a small flash sale.
+// Walks the running stack (Docker Compose or the kind cluster) through the saga's outcomes and a small flash sale.
 // Exits with 1 when an outcome differs from the expected one, so CI can run it as an end-to-end check.
 import { randomUUID } from 'node:crypto'
 
-const ORDERS = process.env.ORDERS_URL ?? 'http://localhost:3001'
-const INVENTORY = process.env.INVENTORY_URL ?? 'http://localhost:3002'
-const PAYMENTS = process.env.PAYMENTS_URL ?? 'http://localhost:3003'
+// GATEWAY_URL points all three at one entry point (the Kubernetes gateway routes by path).
+const GATEWAY = process.env.GATEWAY_URL
+const ORDERS = GATEWAY ?? process.env.ORDERS_URL ?? 'http://localhost:3001'
+const INVENTORY = GATEWAY ?? process.env.INVENTORY_URL ?? 'http://localhost:3002'
+const PAYMENTS = GATEWAY ?? process.env.PAYMENTS_URL ?? 'http://localhost:3003'
 const FINAL = ['CONFIRMED', 'REJECTED', 'CANCELLED']
 
 interface Order {

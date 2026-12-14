@@ -2,3 +2,4 @@
 **/src/generated
 **/migrations
 package-lock.json
+deploy/helm/*/templates

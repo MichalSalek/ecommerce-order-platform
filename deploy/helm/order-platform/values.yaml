@@ -1,0 +1,45 @@
+# Full image references; scripts/k8s-up.sh passes content-addressed tags so that a rebuilt image
+# always rolls out.
+images:
+  orders: order-platform/orders:local
+  inventory: order-platform/inventory:local
+  payments: order-platform/payments:local
+imagePullPolicy: IfNotPresent
+
+kafkaBootstrap: kafka-kafka-bootstrap:9092
+
+# Changing this value restarts every pod with a rolling update; CI uses it to exercise an upgrade.
+rollout: '1'
+
+gateway:
+  enabled: true
+  # kind maps this node port to the host (deploy/terraform/kind).
+  nodePort: 30080
+
+defaults:
+  replicas: 2
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 5
+    cpuUtilization: 70
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { memory: 384Mi }
+
+services:
+  orders:
+    port: 3001
+    paths: [/orders, /products]
+    # Short on purpose, like the Compose stack, so the demo can show the timeout path.
+    env:
+      ORDER_TIMEOUT_MS: '5000'
+  inventory:
+    port: 3002
+    paths: [/stock]
+    env: {}
+  payments:
+    port: 3003
+    paths: [/payments]
+    env:
+      PAYMENT_LATENCY_MS: '50'
+      PAYMENT_SLOW_MS: '10000'

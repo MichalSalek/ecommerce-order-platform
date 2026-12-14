@@ -1,0 +1,43 @@
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "name" $name "svc" $svc "root" $ }}
+---
+# Runs before the new pods on install and on every upgrade. Migrations are additive (expand and
+# contract), so old pods keep working against the new schema during the rolling update.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-migrate
+  labels:
+    {{- include "op.labels" $ctx | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "op.labels" $ctx | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: migrate
+          image: {{ index $.Values.images $name }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          command: [../../node_modules/.bin/prisma, migrate, deploy]
+          env:
+            {{- include "op.env" $ctx | nindent 12 }}
+            - name: HOME
+              value: /tmp
+          securityContext: {{- include "op.securityContext" $ctx | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
