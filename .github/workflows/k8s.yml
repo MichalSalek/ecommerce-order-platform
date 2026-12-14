@@ -1,8 +1,8 @@
 name: k8s
 
 # The whole platform on a kind cluster, built by the same Terraform as locally: operators, Kafka,
-# databases, migrations, services and the gateway, then the demo through the gateway, a rolling
-# upgrade and the demo again.
+# databases, migrations, services and the gateway. Then the demo through the gateway, a rolling
+# upgrade and killed pods while orders keep coming, and the demo again.
 on:
   push:
     branches: [main]
@@ -51,8 +51,10 @@ jobs:
         run: scripts/k8s-up.sh
       - name: Demo through the gateway
         run: npm run k8s:demo
-      - name: Rolling upgrade (migrations run again as a pre-upgrade hook)
-        run: scripts/k8s-up.sh -var rollout=2
+      - name: Rolling upgrade under load (migrations run again as a pre-upgrade hook)
+        run: node scripts/under-load.ts scripts/k8s-up.sh -var rollout=2
+      - name: Killed pods under load
+        run: node scripts/under-load.ts scripts/k8s-kill-pods.sh
       - name: Demo after the upgrade
         run: npm run k8s:demo
       - name: Cluster state
