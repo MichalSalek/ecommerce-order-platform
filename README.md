@@ -1,0 +1,192 @@
+# ecommerce-order-platform
+
+**English** | [Polski](README.pl.md)
+
+An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
+
+I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every claim below is backed by a test or a script you can run.
+
+| If you want to see...                | Start here                                                                                                                                                           |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| How the order flow is decided        | [The saga as one pure function](apps/orders/src/saga.ts) and [its tests](apps/orders/src/saga.spec.ts)                                                               |
+| How overselling is prevented         | [The reservation](apps/inventory/src/reservations.ts) and [200 orders racing for 10 units](test/inventory-concurrency.int-spec.ts)                                   |
+| How events leave and enter a service | [Outbox relay](packages/outbox/src/relay.ts), [inbox](packages/messaging/src/inbox.ts), [consumer with retries and dead letters](packages/messaging/src/consumer.ts) |
+| The whole system working             | [End-to-end saga test](test/saga.int-spec.ts) and [the demo script](scripts/demo.ts)                                                                                 |
+
+## How an order flows
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant O as orders
+    participant I as inventory
+    participant P as payments
+    C->>O: POST /orders (Idempotency-Key)
+    O->>O: order PENDING + OrderPlaced in one transaction
+    O-->>I: OrderPlaced (orders.events.v1)
+    I->>I: reserve every line or none
+    I-->>O: InventoryReserved or InventoryRejected
+    I-->>P: InventoryReserved (inventory.events.v1)
+    P->>P: charge, idempotent per order
+    P-->>O: PaymentSucceeded or PaymentFailed (payments.events.v1)
+    O->>O: CONFIRMED, or CANCELLED + OrderCancelled
+    O-->>I: OrderCancelled: give the stock back
+    O-->>P: OrderCancelled: refund a late charge
+```
+
+Each service owns its PostgreSQL database and reaches the others only through events. Every event is keyed by the order id, so the events of one order keep their order within a topic.
+
+```mermaid
+flowchart LR
+    subgraph orders
+      OA[HTTP API] --> ODB[(orders DB<br/>orders, outbox, inbox)]
+      OR[relay] --> K
+      ODB --> OR
+    end
+    subgraph inventory
+      IDB[(inventory DB<br/>stock, reservations)]
+    end
+    subgraph payments
+      PDB[(payments DB<br/>payments)]
+    end
+    K{{Kafka<br/>orders / inventory / payments events<br/>6 partitions, key = orderId}}
+    K --> inventory
+    K --> payments
+    K --> orders
+    inventory --> K
+    payments --> K
+```
+
+## Run it
+
+Requirements: Docker with Compose and Node.js 24.
+
+```bash
+npm ci
+docker compose up --build --detach --wait
+npm run demo
+```
+
+The demo places real orders through the HTTP API and checks each outcome:
+
+```
+ok    in stock, card works               CONFIRMED
+ok    same request retried, same key     200, same order
+ok    card declined                      CANCELLED (payment_failed)
+ok    stock after the declined card      20
+ok    product out of stock               REJECTED (out_of_stock)
+ok    payment slower than the timeout    CANCELLED (payment_timeout)
+ok    stock after the timeout            20
+ok    late charge                        REFUNDED
+ok    flash sale: 50 buyers, 10 units    CONFIRMED 10, REJECTED 40, left 0
+```
+
+The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) and `:3003/docs` (payments). `docker compose --profile tools up -d` adds a Kafka UI on `http://localhost:8080` to browse topics, messages and consumer lag.
+
+A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack).
+
+`GET /health` reports ready only when the database answers and the service's Kafka consumer has joined its group; `GET /health/live` only says the process is up. Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out.
+
+## Design decisions
+
+### Writing to the database and publishing an event
+
+**What usually happens:** a handler saves the order and then publishes an event. If the process dies between the two, the database says "placed" and no other service ever hears about it. Publishing first has the opposite problem.
+
+**What happens here:** the event is written to an `outbox_event` table in the same transaction as the order ([`appendToOutbox`](packages/outbox/src/outbox.ts)). A relay in the same service reads unpublished rows in insert order, publishes them and marks them sent ([`OutboxRelay`](packages/outbox/src/relay.ts)). A transaction-scoped advisory lock lets one relay per database work at a time, so events of one order cannot overtake each other even with several instances running.
+
+**What it gives:** no lost events. The price is that an event can be published twice: if the process dies after Kafka accepted a batch but before the commit, the batch goes out again. [This test](test/outbox-and-dead-letters.int-spec.ts) kills the relay at exactly that point.
+
+NestJS ships a transactional outbox package; I wrote this one by hand to show the mechanism, and polling keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the polling delay and the extra queries.
+
+### Receiving a message twice
+
+**What usually happens:** consumers assume each message arrives once. Kafka delivers at least once: after a crash, a rebalance or a duplicate from an outbox, the same message comes again, and a naive handler reserves stock twice.
+
+**What happens here:** each handler starts by inserting the message id into an `inbox_message` table in the same transaction as its effect ([`claimInbox`](packages/messaging/src/inbox.ts)). A second delivery hits the primary key, the handler does nothing, and the offset moves on.
+
+**What it gives:** at-least-once delivery with effects that happen once. [The tests](test/inventory-concurrency.int-spec.ts) redeliver a reservation and a cancellation and check that the stock moved only once.
+
+### Selling the last unit
+
+**What usually happens:** read the stock, check it, write the new value. Two requests read "1 left" at the same moment and both sell it.
+
+**What happens here:** a reservation is one conditional statement per line, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL locks the row and re-checks the condition against the committed value, so the decrement either happens on a sufficient stock or not at all. All lines of an order are reserved in one transaction, locked in SKU order so that two orders sharing products cannot deadlock. A `CHECK (available >= 0)` constraint is the last line of defence.
+
+**What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the next stage measures that and puts a Redis gate in front of it.
+
+### Deciding the order's fate
+
+**What usually happens:** the order status is changed wherever an event is handled, and the rules end up spread over several handlers.
+
+**What happens here:** the saga is orchestrated by the orders service, and its rules are one pure function, [`decide(status, input)`](apps/orders/src/saga.ts), tested without a database. Stock and payment events come from two topics, so they can arrive in either order: a payment can be processed before the reservation that caused it. Every input is judged against the current state, and an input that no longer matters returns no transition. The row is locked while deciding, so the consumer and the timeout job cannot both win.
+
+**What it gives:** one place to read the whole flow, and a clear answer to "what if this event comes late". Choreography, where each service reacts to the others without a coordinator, has fewer central parts but makes the flow harder to follow and to test.
+
+### A payment that comes too late
+
+**What usually happens:** the order waits for payment forever, or a timeout cancels it while the charge is still in flight and the customer pays for nothing.
+
+**What happens here:** the orders service is the only one that times orders out. When it cancels, it publishes `OrderCancelled`; inventory returns the stock and payments either refunds the charge or, if the cancellation arrived first, records the order as skipped so the reservation is never charged. Both payment handlers take the same per-order advisory lock, so the two arrival orders are handled correctly ([`Payments`](apps/payments/src/payments.ts)). The card provider is called with the order id as its idempotency key, so a redelivered message never charges twice.
+
+**What it gives:** [the end-to-end test](test/saga.int-spec.ts) places an order with a slow bank, sees it cancelled with `payment_timeout`, the stock returned, and the late charge refunded or never taken.
+
+### Retries and dead letters
+
+**What usually happens:** a message that keeps failing is retried forever and blocks its partition, or is dropped and lost.
+
+**What happens here:** the consumer retries in place with exponential backoff, five attempts by default. Then the message goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it.
+
+**What it gives:** the order of events per order is kept and nothing disappears silently. The cost is head-of-line blocking while a message is retried, which is fine for these short database operations. Slow work such as sending e-mail belongs on a work queue with per-message retries; that is where RabbitMQ comes in, in a later stage.
+
+### Event contracts
+
+Events are versioned (`OrderPlaced@1`) and validated with Zod on both ends ([`events.ts`](packages/contracts/src/events.ts)). Stored examples of every event live in [`fixtures`](packages/contracts/fixtures), and [a test](packages/contracts/src/envelope.spec.ts) makes sure the current schemas still read all of them, so a schema change cannot quietly send real messages to the dead-letter topic after a deploy.
+
+### Retrying a request: Idempotency-Key
+
+`POST /orders` requires an `Idempotency-Key` header. The same key with the same body returns the order created the first time (200 instead of 201); the same key with a different body is a client bug and gets 409. A unique index on `(customer_id, idempotency_key)` settles the race when two identical requests arrive at once ([`OrdersService.place`](apps/orders/src/orders.service.ts)).
+
+### The Kafka client
+
+The services use [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript), wrapped in a small module of their own ([`packages/messaging`](packages/messaging/src)). The Kafka transport built into NestJS depends on `kafkajs`, whose last release came out in February 2023. The producer is idempotent, so a retry inside the client cannot duplicate or reorder messages within a partition.
+
+## How I verify a change
+
+| Question                                                | Where the answer comes from                                                                          |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                               |
+| Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)      |
+| Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)  |
+| Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts) |
+| Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)        |
+| Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                   |
+
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers, an image scan with Trivy, and pushes the images to GitHub Container Registry from `main`. CodeQL scans the code.
+
+```bash
+npm run build      # Prisma clients and TypeScript
+npm run lint
+npm run typecheck
+npm test           # unit tests
+npm run test:int   # integration tests, needs Docker
+```
+
+## Engineering with AI agents
+
+I designed the flow, the failure cases and the tests that decide whether a change is right, and coding agents implemented much of the code under that plan. I review every change against those tests and the decisions above, and I can explain each of them. The tests in this repository are the acceptance criteria I give an agent before it writes code.
+
+## Limits
+
+- One Kafka broker and one PostgreSQL server locally; replication, partition reassignment and failover are not exercised yet.
+- The payment provider is a fake. A real one would be called outside the database transaction, with the result recorded in a second step.
+- The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
+- No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
+
+## Next
+
+Kubernetes on kind with Helm and Terraform, then tracing and metrics with OpenTelemetry, Prometheus and Grafana together with k6 load tests of the flash sale, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+
+## License
+
+MIT
