@@ -6,7 +6,7 @@
 
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
-I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every claim below is backed by a test or a script you can run, locally with Docker Compose or on a local Kubernetes cluster.
+I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every behaviour described below is backed by a test or a script you can run, locally with Docker Compose or on a local Kubernetes cluster.
 
 | If you want to see...                | Start here                                                                                                                                                           |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -92,7 +92,7 @@ A customer id starting with `declined` gets a declined card, and one starting wi
 
 ## Run it on Kubernetes
 
-Requirements: Docker, Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl and Terraform 1.14 or newer.
+Requirements: Docker with Compose (it builds the images), Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl and Terraform 1.14 or newer.
 
 ```bash
 npm run k8s:up      # builds the images, then terraform apply: cluster, operators, data, services
@@ -100,7 +100,7 @@ npm run k8s:demo    # the same demo, through the gateway on http://localhost:808
 npm run k8s:down    # terraform destroy
 ```
 
-One `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) creates a kind cluster with a control plane and two workers, installs the operators with Helm, then two charts of this repository: [`data`](deploy/helm/data) (Kafka and the databases) and [`order-platform`](deploy/helm/order-platform) (migrations, services, gateway). It takes about four minutes on my machine. CI runs the same code on every change ([`k8s.yml`](.github/workflows/k8s.yml)).
+One `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) creates a kind cluster with a control plane and two workers, installs the operators with Helm, then two charts of this repository: [`data`](deploy/helm/data) (Kafka and the databases) and [`order-platform`](deploy/helm/order-platform) (migrations, services, gateway). It takes about four minutes on my machine. CI runs the same code on every push to `main` that changes the code, the charts or the scripts ([`k8s.yml`](.github/workflows/k8s.yml)).
 
 ```mermaid
 flowchart LR
@@ -128,7 +128,7 @@ flowchart LR
 
 **What happens here:** the event is written to an `outbox_event` table in the same transaction as the order ([`appendToOutbox`](packages/outbox/src/outbox.ts)). A relay in the same service reads unpublished rows in insert order, publishes them and marks them sent ([`OutboxRelay`](packages/outbox/src/relay.ts)). A transaction-scoped advisory lock lets one relay per database work at a time, so events of one order cannot overtake each other even with several instances running.
 
-**What it gives:** no lost events. The price is that an event can be published twice: if the process dies after Kafka accepted a batch but before the commit, the batch goes out again. [This test](test/outbox-and-dead-letters.int-spec.ts) kills the relay at exactly that point.
+**What it gives:** no lost events. The price is that an event can be published twice: if the process dies after Kafka accepted a batch but before the commit, the batch goes out again. [This test](test/outbox-and-dead-letters.int-spec.ts) makes the relay fail at exactly that point.
 
 NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)); I wrote this one by hand to show the mechanism, and polling keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the polling delay and the extra queries.
 
@@ -160,17 +160,17 @@ NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmj
 
 **What usually happens:** the order waits for payment forever, or a timeout cancels it while the charge is still in flight and the customer pays for nothing.
 
-**What happens here:** the orders service is the only one that times orders out. When it cancels, it publishes `OrderCancelled`; inventory returns the stock and payments either refunds the charge or, if the cancellation arrived first, records the order as skipped so the reservation is never charged. Both payment handlers take the same per-order advisory lock, so the two arrival orders are handled correctly ([`Payments`](apps/payments/src/payments.ts)). The card provider is called with the order id as its idempotency key, so a redelivered message never charges twice.
+**What happens here:** the orders service is the only one that times orders out. When it cancels, it publishes `OrderCancelled`; inventory returns the stock and payments either refunds the charge or, if the cancellation arrived first, records the order as skipped so the reservation is never charged. The card provider is never called inside a database transaction: payments first records the charge as in flight (`CHARGING`), calls the provider, then records the result. A cancellation that arrives during the charge is noted on that row, and the charge is refunded as soon as it succeeds. Each of these short steps takes the same per-order advisory lock, so every arrival order ends in one state ([`Payments`](apps/payments/src/payments.ts)). A message is marked handled only when its work is complete, so a crash mid-charge leaves the row in `CHARGING` and the redelivered message resumes it; the provider gets the order id as its idempotency key and charges once.
 
-**What it gives:** [the end-to-end test](test/saga.int-spec.ts) places an order with a slow bank, sees it cancelled with `payment_timeout`, the stock returned, and the late charge refunded or never taken.
+**What it gives:** [the end-to-end test](test/saga.int-spec.ts) places an order with a slow bank, sees it cancelled with `payment_timeout`, the stock returned and the late charge refunded. [A payments test](test/payments.int-spec.ts) holds the provider's answer and drives each interleaving by hand: cancellation during the charge, before it and after it, a crash mid-charge and a declined card.
 
 ### Retries and dead letters
 
 **What usually happens:** a message that keeps failing is retried forever and blocks its partition, or is dropped and lost.
 
-**What happens here:** the consumer retries in place with exponential backoff, five attempts by default. Then the message goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it.
+**What happens here:** the consumer retries in place with exponential backoff, five attempts by default. Then the message goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it. An error that says the database or the network is away is different: that message is retried until it passes, with the backoff capped at five seconds, because sending a compensation to the dead-letter topic during a ten-second database restart would leave the saga half undone ([`isTransient`](packages/messaging/src/transient.ts)). On shutdown a retry stops without committing the offset, and the next owner of the partition gets the message again.
 
-**What it gives:** the order of events per order is kept and nothing disappears silently. Partitions are consumed in parallel, so a slow or failing message holds back only its own partition, one sixth of the orders. That cost is acceptable for short database operations; it is why the fake card payment inside the payments consumer is a limit of this stage (see Limits), and why slow work such as sending e-mail belongs on a work queue with per-message retries. That is where RabbitMQ comes in, in a later stage.
+**What it gives:** the order of events per order is kept and nothing disappears silently. Partitions are consumed in parallel, so a slow or failing message holds back only its own partition, one sixth of the orders. That cost is acceptable for short database operations; a slow card provider still holds back its partition while payments waits for it, and slow work such as sending e-mail belongs on a work queue with per-message retries. That is where RabbitMQ comes in, in a later stage.
 
 ### Event contracts
 
@@ -202,7 +202,7 @@ The services use [`@confluentinc/kafka-javascript`](https://github.com/confluent
 
 **What usually happens:** Kubernetes sends SIGTERM while the load balancer still routes to the pod, the process exits in the middle of a message, and every deploy costs a few failed requests.
 
-**What happens here:** each pod first waits five seconds in a `preStop` hook, so the gateway stops routing to it; then SIGTERM stops the Kafka consumer after its current message, commits the offsets and flushes the outbox ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Rolling updates add a pod before removing one (`maxUnavailable: 0`), the Deployment leaves its replica count to the autoscaler so that an upgrade does not shrink a service the autoscaler has scaled out, a new pod is ready only once its consumer has partitions, and a PodDisruptionBudget keeps one pod of each service during node drains. Pods run as non-root with a read-only root filesystem.
+**What happens here:** each pod first waits five seconds in a `preStop` hook, so the gateway stops routing to it; then SIGTERM closes the HTTP server, stops the Kafka consumer after its current message, commits the offsets and publishes what is left in the outbox for up to five seconds; anything still there goes out from another instance ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Rolling updates add a pod before removing one (`maxUnavailable: 0`), the Deployment leaves its replica count to the autoscaler so that an upgrade does not shrink a service the autoscaler has scaled out, a new pod is ready only once its consumer has partitions, and a PodDisruptionBudget keeps one pod of each service during node drains (only when a service runs more than one pod, otherwise it would block every drain). Pods run as non-root with a read-only root filesystem.
 
 **What it gives:** [`under-load.ts`](scripts/under-load.ts) places orders through the gateway while a command runs and fails unless every request got 201, every order ended CONFIRMED with one succeeded payment, and the stock went down by exactly the number of orders. CI runs it during a rolling upgrade of all three services and while [one pod of each service goes away](scripts/k8s-kill-pods.sh): orders and inventory are deleted the normal way, and the payments container is killed with SIGKILL on its node, as in a crash. A crashed consumer keeps its partitions until its session times out (10 s here), so for that run the script also accepts orders cancelled by the saga timeout, as long as their payment was refunded or skipped and their stock returned. In the runs so far every order was confirmed anyway.
 
@@ -231,6 +231,8 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 | Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                                            |
 | Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)                    |
 | Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts)                   |
+| Does a database outage send compensations to the DLQ?   | [A handler failing as if the database were down, past the last attempt](test/outbox-and-dead-letters.int-spec.ts)      |
+| Can a cancellation and a slow charge both take money?   | [Payments with the provider's answer held back](test/payments.int-spec.ts)                                             |
 | Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)                          |
 | Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                     |
 | Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml) |
@@ -254,9 +256,10 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 - One Kafka broker everywhere; one PostgreSQL server for the three databases in Compose and one instance per database on kind. The charts accept more (`kafka.replicas`, `postgres.instances`), but broker failover and database switchover are not exercised yet.
 - The autoscaler scales on CPU. For the consumers, lag is the better signal; that needs the metrics of the next stage.
-- The consumers use Kafka's classic group protocol: every pod added or removed pauses the group's partitions for a few seconds while it rebalances. That is why orders time out after 10 s on Kubernetes rather than the 5 s of the Compose demo, which cancelled some orders during an upgrade on the cluster. The newer consumer protocol (KIP-848) rebalances without stopping the group; it is not tried yet.
+- The consumers use Kafka's classic group protocol: with the default eager assignment, every pod added or removed pauses the group's partitions for a few seconds while it rebalances. That is why orders time out after 10 s on Kubernetes rather than the 5 s of the Compose demo, which cancelled some orders during an upgrade on the cluster. The newer consumer protocol (KIP-848) rebalances without stopping the group; it is not tried yet.
 - Traffic inside the cluster is not encrypted (plain Kafka listener, no service mesh).
-- The payment provider is a fake, called inside the payments consumer and the database transaction. A real one would be called outside the transaction, with the result recorded in a second step. The fake remembers its idempotency keys in memory, so a charge interrupted before its commit could be repeated after a restart of payments; a real provider keeps those keys on its side.
+- The payment provider is a fake. It remembers its idempotency keys in the memory of one process, so a charge resumed after a crash, or by another replica, would be taken again; a real provider keeps those keys on its side.
+- Any pod labelled as part of the platform can publish to any topic: Kafka has no authentication or ACLs yet.
 - The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
 - No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
 

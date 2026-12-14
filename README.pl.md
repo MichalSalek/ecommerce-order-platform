@@ -6,7 +6,7 @@
 
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
-To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://github.com/MichalSalek/ecommerce-agent-ai), które ma katalog i koszyk, ale nie ma składania zamówień, i korzysta z tych samych danych produktów. Nic tutaj nie działa na produkcji. Każde twierdzenie poniżej potwierdza test albo skrypt, który możesz uruchomić lokalnie w Docker Compose albo na lokalnym klastrze Kubernetes.
+To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://github.com/MichalSalek/ecommerce-agent-ai), które ma katalog i koszyk, ale nie ma składania zamówień, i korzysta z tych samych danych produktów. Nic tutaj nie działa na produkcji. Każde opisane poniżej zachowanie potwierdza test albo skrypt, który możesz uruchomić lokalnie w Docker Compose albo na lokalnym klastrze Kubernetes.
 
 | Jeśli chcesz zobaczyć...                          | Zacznij tutaj                                                                                                                                                         |
 | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -71,7 +71,7 @@ Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient o id
 
 ## Uruchomienie na Kubernetesie
 
-Potrzebne są Docker, Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl i Terraform 1.14 lub nowszy.
+Potrzebne są Docker z Compose (buduje obrazy), Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl i Terraform 1.14 lub nowszy.
 
 ```bash
 npm run k8s:up      # buduje obrazy, potem terraform apply: klaster, operatory, dane, usługi
@@ -79,7 +79,7 @@ npm run k8s:demo    # to samo demo przez bramę pod http://localhost:8088
 npm run k8s:down    # terraform destroy
 ```
 
-Jedno `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) tworzy klaster kind z węzłem sterującym i dwoma roboczymi, instaluje operatory przez Helm, a potem dwa charty z tego repozytorium: [`data`](deploy/helm/data) (Kafka i bazy) oraz [`order-platform`](deploy/helm/order-platform) (migracje, usługi, brama). Na moim komputerze trwa to około czterech minut. CI uruchamia ten sam kod przy każdej zmianie ([`k8s.yml`](.github/workflows/k8s.yml)).
+Jedno `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) tworzy klaster kind z węzłem sterującym i dwoma roboczymi, instaluje operatory przez Helm, a potem dwa charty z tego repozytorium: [`data`](deploy/helm/data) (Kafka i bazy) oraz [`order-platform`](deploy/helm/order-platform) (migracje, usługi, brama). Na moim komputerze trwa to około czterech minut. CI uruchamia ten sam kod przy każdym pushu na `main`, który zmienia kod, charty albo skrypty ([`k8s.yml`](.github/workflows/k8s.yml)).
 
 ```mermaid
 flowchart LR
@@ -107,7 +107,7 @@ flowchart LR
 
 **Jak jest tutaj:** zdarzenie trafia do tabeli `outbox_event` w tej samej transakcji co zamówienie ([`appendToOutbox`](packages/outbox/src/outbox.ts)). Relay w tej samej usłudze czyta nieopublikowane wiersze w kolejności zapisu, publikuje je i oznacza jako wysłane ([`OutboxRelay`](packages/outbox/src/relay.ts)). Blokada doradcza na czas transakcji (advisory lock) sprawia, że w danej bazie pracuje naraz tylko jeden relay, więc zdarzenia jednego zamówienia nie wyprzedzają się nawet przy kilku instancjach.
 
-**Co to daje:** żadne zdarzenie nie ginie. Ceną jest to, że zdarzenie może zostać opublikowane dwa razy: jeśli proces padnie po tym, jak Kafka przyjęła paczkę, ale przed commitem, paczka wyjdzie ponownie. [Ten test](test/outbox-and-dead-letters.int-spec.ts) zabija relay dokładnie w tym miejscu.
+**Co to daje:** żadne zdarzenie nie ginie. Ceną jest to, że zdarzenie może zostać opublikowane dwa razy: jeśli proces padnie po tym, jak Kafka przyjęła paczkę, ale przed commitem, paczka wyjdzie ponownie. [Ten test](test/outbox-and-dead-letters.int-spec.ts) symuluje awarię relaya dokładnie w tym miejscu.
 
 NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)). Ten napisałem ręcznie, żeby pokazać mechanizm, a polling ogranicza liczbę ruchomych części. Przy większej liczbie zdarzeń przeszedłbym na change data capture (Debezium czytający log PostgreSQL), które usuwa opóźnienie pollingu i dodatkowe zapytania.
 
@@ -139,17 +139,17 @@ NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www
 
 **Jak zwykle bywa:** zamówienie czeka na płatność w nieskończoność albo limit czasu je anuluje, gdy obciążenie karty jeszcze trwa, i klient płaci za nic.
 
-**Jak jest tutaj:** tylko usługa zamówień anuluje zamówienia po czasie. Wtedy publikuje `OrderCancelled`: magazyn zwraca towar, a płatności zwracają pieniądze albo, jeśli anulowanie dotarło pierwsze, zapisują zamówienie jako pominięte, żeby za tę rezerwację nigdy nie pobrać pieniędzy. Oba handlery płatności biorą tę samą blokadę doradczą dla zamówienia, więc obie kolejności przyjścia zdarzeń są obsłużone poprawnie ([`Payments`](apps/payments/src/payments.ts)). Operator kart dostaje id zamówienia jako klucz idempotencji, więc ponownie dostarczona wiadomość nigdy nie obciąży karty dwa razy.
+**Jak jest tutaj:** tylko usługa zamówień anuluje zamówienia po czasie. Wtedy publikuje `OrderCancelled`: magazyn zwraca towar, a płatności zwracają pieniądze albo, jeśli anulowanie dotarło pierwsze, zapisują zamówienie jako pominięte, żeby za tę rezerwację nigdy nie pobrać pieniędzy. Operator kart nigdy nie jest wywoływany wewnątrz transakcji bazy: płatności najpierw zapisują obciążenie jako trwające (`CHARGING`), potem wołają operatora, a na końcu zapisują wynik. Anulowanie, które przyjdzie w trakcie obciążenia, zostaje odnotowane w tym wierszu, a pieniądze wracają, gdy tylko obciążenie się uda. Każdy z tych krótkich kroków bierze tę samą blokadę doradczą dla zamówienia, więc każda kolejność przyjścia zdarzeń kończy się jednym stanem ([`Payments`](apps/payments/src/payments.ts)). Wiadomość jest oznaczana jako obsłużona dopiero po zakończeniu jej pracy, więc awaria w trakcie obciążenia zostawia wiersz w `CHARGING`, a ponownie dostarczona wiadomość kończy ten krok. Operator dostaje id zamówienia jako klucz idempotencji i obciąża raz.
 
-**Co to daje:** [test end-to-end](test/saga.int-spec.ts) składa zamówienie z wolnym bankiem i sprawdza, że zostało anulowane z powodem `payment_timeout`, towar wrócił na stan, a spóźniona płatność została zwrócona albo w ogóle nie pobrana.
+**Co to daje:** [test end-to-end](test/saga.int-spec.ts) składa zamówienie z wolnym bankiem i sprawdza, że zostało anulowane z powodem `payment_timeout`, towar wrócił na stan, a spóźniona płatność została zwrócona. [Test płatności](test/payments.int-spec.ts) wstrzymuje odpowiedź operatora i ręcznie przeprowadza każdą kolejność: anulowanie w trakcie obciążenia, przed nim i po nim, awarię w trakcie obciążenia oraz odrzuconą kartę.
 
 ### Ponowienia i dead-letter
 
 **Jak zwykle bywa:** wiadomość, która ciągle zawodzi, jest ponawiana bez końca i blokuje partycję albo zostaje porzucona i ginie.
 
-**Jak jest tutaj:** konsument ponawia w miejscu z wykładniczo rosnącym odstępem, domyślnie pięć prób. Potem wiadomość trafia do `<topic>.dlq` z nagłówkami, które mówią, dlaczego, po ilu próbach oraz z której partycji i offsetu przyszła ([`EventConsumer`](packages/messaging/src/consumer.ts)). Wiadomość niepasująca do żadnego znanego kontraktu trafia tam od razu, bo ponowienie jej nie naprawi.
+**Jak jest tutaj:** konsument ponawia w miejscu z wykładniczo rosnącym odstępem, domyślnie pięć prób. Potem wiadomość trafia do `<topic>.dlq` z nagłówkami, które mówią, dlaczego, po ilu próbach oraz z której partycji i offsetu przyszła ([`EventConsumer`](packages/messaging/src/consumer.ts)). Wiadomość niepasująca do żadnego znanego kontraktu trafia tam od razu, bo ponowienie jej nie naprawi. Inaczej jest z błędem, który mówi, że baza albo sieć są chwilowo niedostępne: taka wiadomość jest ponawiana do skutku, z odstępem najwyżej pięciu sekund, bo wysłanie kompensacji do dead-letter w trakcie dziesięciosekundowego restartu bazy zostawiłoby sagę w połowie ([`isTransient`](packages/messaging/src/transient.ts)). Przy zamykaniu ponawianie kończy się bez zatwierdzenia offsetu, więc następny właściciel partycji dostanie tę wiadomość jeszcze raz.
 
-**Co to daje:** kolejność zdarzeń zamówienia jest zachowana i nic nie znika po cichu. Partycje są obsługiwane równolegle, więc wolna albo zawodząca wiadomość wstrzymuje tylko swoją partycję, czyli jedną szóstą zamówień (head-of-line blocking). Przy krótkich operacjach na bazie to akceptowalny koszt. Właśnie dlatego atrapa płatności kartą wewnątrz konsumenta płatności jest ograniczeniem tego etapu (patrz Ograniczenia), a wolna praca, jak wysyłka e-maili, powinna trafiać do kolejki zadań, w której każdą wiadomość ponawia się osobno. Do tego posłuży RabbitMQ w jednym z kolejnych etapów.
+**Co to daje:** kolejność zdarzeń zamówienia jest zachowana i nic nie znika po cichu. Partycje są obsługiwane równolegle, więc wolna albo zawodząca wiadomość wstrzymuje tylko swoją partycję, czyli jedną szóstą zamówień (head-of-line blocking). Przy krótkich operacjach na bazie to akceptowalny koszt. Wolny operator kart nadal wstrzymuje swoją partycję, dopóki płatności na niego czekają, a wolna praca, jak wysyłka e-maili, powinna trafiać do kolejki zadań, w której każdą wiadomość ponawia się osobno. Do tego posłuży RabbitMQ w jednym z kolejnych etapów.
 
 ### Kontrakty zdarzeń
 
@@ -181,7 +181,7 @@ Usługi korzystają z [`@confluentinc/kafka-javascript`](https://github.com/conf
 
 **Jak zwykle bywa:** Kubernetes wysyła SIGTERM, gdy load balancer wciąż kieruje ruch do poda, proces kończy się w połowie wiadomości i każde wdrożenie kosztuje kilka nieudanych żądań.
 
-**Jak jest tutaj:** każdy pod najpierw czeka pięć sekund w hooku `preStop`, żeby brama przestała kierować do niego ruch. Po SIGTERM aplikacja zatrzymuje konsumenta Kafki po bieżącej wiadomości, zatwierdza offsety i wysyła resztę outboxa ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Aktualizacja najpierw dodaje nowy pod, a dopiero potem usuwa stary (`maxUnavailable: 0`). Deployment zostawia liczbę replik autoskalerowi, więc aktualizacja nie zmniejsza usługi, którą autoskaler rozbudował. Nowy pod jest gotowy dopiero wtedy, gdy jego konsument dostał partycje, a PodDisruptionBudget zostawia co najmniej jeden pod każdej usługi przy opróżnianiu węzła. Pody działają bez roota i z systemem plików tylko do odczytu.
+**Jak jest tutaj:** każdy pod najpierw czeka pięć sekund w hooku `preStop`, żeby brama przestała kierować do niego ruch. Po SIGTERM aplikacja zamyka serwer HTTP, zatrzymuje konsumenta Kafki po bieżącej wiadomości, zatwierdza offsety i przez najwyżej pięć sekund publikuje to, co zostało w outboxie. Resztę wyśle inna instancja ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Aktualizacja najpierw dodaje nowy pod, a dopiero potem usuwa stary (`maxUnavailable: 0`). Deployment zostawia liczbę replik autoskalerowi, więc aktualizacja nie zmniejsza usługi, którą autoskaler rozbudował. Nowy pod jest gotowy dopiero wtedy, gdy jego konsument dostał partycje, a PodDisruptionBudget zostawia co najmniej jeden pod każdej usługi przy opróżnianiu węzła (tylko gdy usługa ma więcej niż jeden pod, inaczej blokowałby każde opróżnianie). Pody działają bez roota i z systemem plików tylko do odczytu.
 
 **Co to daje:** [`under-load.ts`](scripts/under-load.ts) składa zamówienia przez bramę, dopóki trwa podane polecenie, i kończy się błędem, jeśli choć jedno żądanie nie dostało 201, choć jedno zamówienie nie dostało statusu CONFIRMED z jedną udaną płatnością albo stan magazynu nie spadł dokładnie o liczbę zamówień. CI uruchamia go w trakcie aktualizacji wszystkich trzech usług i w trakcie [znikania po jednym podzie każdej usługi](scripts/k8s-kill-pods.sh): pody zamówień i magazynu są usuwane normalnie, a kontener płatności jest zabijany sygnałem SIGKILL na swoim węźle, jak przy awarii. Zabity konsument trzyma swoje partycje, dopóki nie wygaśnie jego sesja (tutaj 10 s), więc w tym przebiegu skrypt przyjmuje też zamówienia anulowane po przekroczeniu czasu sagi, jeśli ich płatność została zwrócona albo pominięta, a towar wrócił na stan. W dotychczasowych przebiegach i tak wszystkie zamówienia zostały potwierdzone.
 
@@ -210,6 +210,8 @@ Usługi stoją za [Envoy Gateway](https://gateway.envoyproxy.io/) skonfigurowany
 | Czy dwie instancje relay publikują w złej kolejności?                | [Dwa relaye czytające jedną bazę](test/outbox-and-dead-letters.int-spec.ts)                                                                               |
 | Czy po awarii zdarzenie ginie albo jego efekt powtarza się dwa razy? | [Relay zabity między publikacją a commitem, potem inbox](test/outbox-and-dead-letters.int-spec.ts)                                                        |
 | Czy zatruta wiadomość zatrzymuje konsumenta?                         | [Test dead-letter z zawodzącym handlerem i niepoprawnym JSON-em](test/outbox-and-dead-letters.int-spec.ts)                                                |
+| Czy awaria bazy wysyła kompensacje do dead-letter?                   | [Handler zawodzący jak przy niedostępnej bazie, dłużej niż limit prób](test/outbox-and-dead-letters.int-spec.ts)                                          |
+| Czy anulowanie i wolne obciążenie mogą razem zabrać pieniądze?       | [Płatności ze wstrzymaną odpowiedzią operatora](test/payments.int-spec.ts)                                                                                |
 | Czy trzy usługi zgadzają się co do każdego wyniku?                   | [Test sagi: trzy aplikacje NestJS, PostgreSQL i Kafka w Testcontainers](test/saga.int-spec.ts)                                                            |
 | Czy spakowany system działa?                                         | CI uruchamia stos z Docker Compose i puszcza na nim [demo](scripts/demo.ts)                                                                               |
 | Czy system przetrwa aktualizację i usuwanie podów?                   | [Zamówienia składane w trakcie aktualizacji i usuwania podów, a potem sprawdzane](scripts/under-load.ts), w [pipeline klastra](.github/workflows/k8s.yml) |
@@ -233,9 +235,10 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 - Wszędzie działa jeden broker Kafki. W Compose trzy bazy dzieli jeden serwer PostgreSQL, a na kind każda baza ma jedną instancję. Charty pozwalają ustawić więcej (`kafka.replicas`, `postgres.instances`), ale przełączanie awaryjne brokera i bazy nie jest jeszcze sprawdzane.
 - Autoskaler skaluje według CPU. Dla konsumentów lepszym sygnałem jest lag, a to wymaga metryk z kolejnego etapu.
-- Konsumenci korzystają z klasycznego protokołu grup Kafki: każdy dodany albo usunięty pod na kilka sekund wstrzymuje partycje grupy na czas rebalansu. Dlatego na Kubernetesie zamówienie czeka do 10 s, a nie 5 s jak w demo na Compose, przy których część zamówień w trakcie aktualizacji klastra została anulowana. Nowszy protokół konsumenta (KIP-848) rebalansuje bez zatrzymywania grupy, ale nie jest jeszcze wypróbowany.
+- Konsumenci korzystają z klasycznego protokołu grup Kafki: przy domyślnym, zachłannym przydziale partycji każdy dodany albo usunięty pod na kilka sekund wstrzymuje partycje grupy na czas rebalansu. Dlatego na Kubernetesie zamówienie czeka do 10 s, a nie 5 s jak w demo na Compose, przy których część zamówień w trakcie aktualizacji klastra została anulowana. Nowszy protokół konsumenta (KIP-848) rebalansuje bez zatrzymywania grupy, ale nie jest jeszcze wypróbowany.
 - Ruch wewnątrz klastra nie jest szyfrowany (listener Kafki bez TLS, bez service mesh).
-- Operator płatności jest atrapą wywoływaną wewnątrz konsumenta płatności i transakcji bazy. Prawdziwego wywoływałbym poza transakcją i zapisywał wynik w drugim kroku. Atrapa pamięta klucze idempotencji w pamięci, więc obciążenie przerwane przed commitem mogłoby się powtórzyć po restarcie usługi płatności. Prawdziwy operator trzyma te klucze u siebie.
+- Operator płatności jest atrapą. Pamięta klucze idempotencji w pamięci jednego procesu, więc obciążenie wznowione po awarii albo przez inną replikę zostałoby pobrane drugi raz. Prawdziwy operator trzyma te klucze u siebie.
+- Każdy pod oznaczony jako część platformy może publikować na każdy topik: Kafka nie ma jeszcze uwierzytelniania ani ACL.
 - Wyprzedaż w demo pokazuje poprawność, nie przepustowość. Testy obciążeniowe z zapisanymi wynikami przyjdą w kolejnym etapie.
 - Nie ma jeszcze uwierzytelniania. Endpoint ustawiający stan magazynu to narzędzie operatora na potrzeby demo.
 
