@@ -11,6 +11,12 @@ on:
       - packages/**
       - deploy/**
       - Dockerfile
+      - .dockerignore
+      - .npmrc
+      - docker-compose.yml
+      - package.json
+      - package-lock.json
+      - tsconfig.base.json
       - scripts/**
       - .github/workflows/k8s.yml
   workflow_dispatch:
@@ -18,9 +24,10 @@ on:
 permissions:
   contents: read
 
+# Every commit on main gets its own complete run; a newer push waits instead of cancelling it.
 concurrency:
   group: k8s-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   kind:
@@ -30,6 +37,8 @@ jobs:
       KUBECONFIG: ${{ github.workspace }}/deploy/terraform/kind/kubeconfig
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -62,6 +71,7 @@ jobs:
       - name: Cluster state
         if: failure()
         run: |
+          set +e
           kubectl get pods -A -o wide
           kubectl -n shop get kafka,kafkatopic,clusters.postgresql.cnpg.io,gateway,httproute,jobs
           kubectl get events -A --sort-by=.lastTimestamp | tail -60

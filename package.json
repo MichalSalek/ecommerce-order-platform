@@ -41,7 +41,12 @@
   },
   "allowScripts": {
     "@confluentinc/kafka-javascript@1.11.1": true,
-    "@prisma/engines@7.10.1": true
+    "@prisma/engines@7.10.1": true,
+    "cpu-features": false,
+    "prisma": false,
+    "protobufjs": false,
+    "ssh2": false,
+    "@scarf/scarf": false
   },
   "overrides": {
     "effect": "^3.22.1"

@@ -33,6 +33,7 @@ spec:
             {{- include "op.env" $ctx | nindent 12 }}
             - name: HOME
               value: /tmp
+          resources: {{- toYaml $.Values.defaults.resources | nindent 12 }}
           securityContext: {{- include "op.securityContext" $ctx | nindent 12 }}
           volumeMounts:
             - name: tmp

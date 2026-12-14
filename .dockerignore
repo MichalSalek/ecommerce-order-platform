@@ -3,4 +3,4 @@
 **/src/generated
 .git
 .github
-load
+**/.env*

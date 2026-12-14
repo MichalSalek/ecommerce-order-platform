@@ -111,7 +111,9 @@ spec:
           type: Utilization
           averageUtilization: {{ $d.autoscaling.cpuUtilization }}
 {{- end }}
+{{- if gt (int (ternary $d.autoscaling.minReplicas $d.replicas $d.autoscaling.enabled)) 1 }}
 ---
+# Only with more than one pod: a budget of one over a single pod would block every node drain.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -123,6 +125,7 @@ spec:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
       app.kubernetes.io/component: api
+{{- end }}
 ---
 # Applies to the API pods and the migration Job (same name label).
 apiVersion: networking.k8s.io/v1
