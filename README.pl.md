@@ -64,7 +64,7 @@ Dokumentacja API w OpenAPI jest pod `http://localhost:3001/docs` (orders), `:300
 
 Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient zaczynający się od `slow` ma płatność trwającą dłużej niż czas na zamówienie (w stosie Compose 5 sekund).
 
-`GET /health` zgłasza gotowość dopiero wtedy, gdy baza odpowiada, a konsument Kafki w usłudze dołączył do swojej grupy. `GET /health/live` mówi tylko, że proces działa. Bez tego rozróżnienia świeżo uruchomiona instancja przyjmuje zamówienia, choć nikt jeszcze nie słucha odpowiedzi na nie, i w stosie Compose takie zamówienia kończą się przekroczeniem czasu.
+`GET /health` zgłasza gotowość dopiero wtedy, gdy baza odpowiada, a konsument Kafki w usłudze dostał od startu swoje partycje. `GET /health/live` mówi tylko, że proces działa ([`HealthController`](apps/orders/src/health.controller.ts), [testy](apps/orders/src/health.controller.spec.ts)). Bez tego rozróżnienia świeżo uruchomiona instancja przyjmuje zamówienia, choć nikt jeszcze nie słucha odpowiedzi na nie, i w stosie Compose takie zamówienia kończą się przekroczeniem czasu. Gotowość nie śledzi późniejszej awarii brokera: klient sam łączy się ponownie, a wyłączanie API HTTP z ruchu przy każdym rebalansie szkodziłoby bardziej.
 
 ## Decyzje projektowe
 
@@ -76,7 +76,7 @@ Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient zacz
 
 **Co to daje:** żadne zdarzenie nie ginie. Ceną jest to, że zdarzenie może zostać opublikowane dwa razy: jeśli proces padnie po tym, jak Kafka przyjęła paczkę, ale przed commitem, paczka wyjdzie ponownie. [Ten test](test/outbox-and-dead-letters.int-spec.ts) zabija relay dokładnie w tym miejscu.
 
-NestJS ma własny pakiet do transactional outbox. Ten napisałem ręcznie, żeby pokazać mechanizm, a polling ogranicza liczbę ruchomych części. Przy większej liczbie zdarzeń przeszedłbym na change data capture (Debezium czytający log PostgreSQL), które usuwa opóźnienie pollingu i dodatkowe zapytania.
+NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)). Ten napisałem ręcznie, żeby pokazać mechanizm, a polling ogranicza liczbę ruchomych części. Przy większej liczbie zdarzeń przeszedłbym na change data capture (Debezium czytający log PostgreSQL), które usuwa opóźnienie pollingu i dodatkowe zapytania.
 
 ### Ta sama wiadomość dwa razy
 
@@ -90,7 +90,7 @@ NestJS ma własny pakiet do transactional outbox. Ten napisałem ręcznie, żeby
 
 **Jak zwykle bywa:** odczyt stanu, sprawdzenie, zapis nowej wartości. Dwa żądania w tej samej chwili czytają „została 1” i obydwa ją sprzedają.
 
-**Jak jest tutaj:** rezerwacja to jedno warunkowe polecenie na pozycję, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL blokuje wiersz i ponownie sprawdza warunek na zatwierdzonej wartości, więc zmniejszenie stanu albo się udaje przy wystarczającym zapasie, albo nie dzieje się wcale. Wszystkie pozycje zamówienia są rezerwowane w jednej transakcji i blokowane w kolejności SKU, więc dwa zamówienia z tymi samymi produktami nie zakleszczą się nawzajem. Ostatnią linią obrony jest ograniczenie `CHECK (available >= 0)`.
+**Jak jest tutaj:** rezerwacja to jedno warunkowe polecenie na pozycję, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL blokuje wiersz i ponownie sprawdza warunek na zatwierdzonej wartości, więc zmniejszenie stanu albo się udaje przy wystarczającym zapasie, albo nie dzieje się wcale. Wszystkie pozycje zamówienia są rezerwowane w jednej transakcji i blokowane w kolejności SKU, więc dwa zamówienia z tymi samymi produktami nie zakleszczą się nawzajem. Test wysyła 100 dwupozycyjnych zamówień, które podają te same produkty w odwrotnej kolejności. Ostatnią linią obrony jest ograniczenie `CHECK (available >= 0)`.
 
 **Co to daje:** w [teście współbieżności](test/inventory-concurrency.int-spec.ts) 200 zamówień walczy o 10 sztuk. Dokładnie 10 zostaje zarezerwowanych, 190 odrzuconych, a stan kończy się na 0. Przy dużym ruchu ten jeden wiersz staje się wąskim gardłem. Następny etap to zmierzy i postawi przed nim bramkę w Redisie.
 
@@ -116,7 +116,7 @@ NestJS ma własny pakiet do transactional outbox. Ten napisałem ręcznie, żeby
 
 **Jak jest tutaj:** konsument ponawia w miejscu z wykładniczo rosnącym odstępem, domyślnie pięć prób. Potem wiadomość trafia do `<topic>.dlq` z nagłówkami, które mówią, dlaczego, po ilu próbach oraz z której partycji i offsetu przyszła ([`EventConsumer`](packages/messaging/src/consumer.ts)). Wiadomość niepasująca do żadnego znanego kontraktu trafia tam od razu, bo ponowienie jej nie naprawi.
 
-**Co to daje:** kolejność zdarzeń zamówienia jest zachowana i nic nie znika po cichu. Kosztem jest blokada kolejki (head-of-line blocking) na czas ponawiania, co przy tych krótkich operacjach na bazie nie przeszkadza. Wolna praca, jak wysyłka e-maili, należy do kolejki zadań z ponowieniami dla każdej wiadomości osobno. Tu wchodzi RabbitMQ, w jednym z kolejnych etapów.
+**Co to daje:** kolejność zdarzeń zamówienia jest zachowana i nic nie znika po cichu. Partycje są obsługiwane równolegle, więc wolna albo zawodząca wiadomość wstrzymuje tylko swoją partycję, czyli jedną szóstą zamówień (head-of-line blocking). Przy krótkich operacjach na bazie to akceptowalny koszt. Dlatego atrapa płatności kartą wewnątrz konsumenta płatności jest ograniczeniem tego etapu (patrz Ograniczenia), a wolna praca, jak wysyłka e-maili, należy do kolejki zadań z ponowieniami dla każdej wiadomości osobno. Tu wchodzi RabbitMQ, w jednym z kolejnych etapów.
 
 ### Kontrakty zdarzeń
 
@@ -124,7 +124,7 @@ Zdarzenia mają wersje (`OrderPlaced@1`) i są walidowane Zodem po obu stronach 
 
 ### Ponowione żądanie: Idempotency-Key
 
-`POST /orders` wymaga nagłówka `Idempotency-Key`. Ten sam klucz z tym samym body zwraca zamówienie utworzone za pierwszym razem (200 zamiast 201). Ten sam klucz z innym body to błąd klienta i dostaje 409. Gdy dwa identyczne żądania przyjdą naraz, wyścig rozstrzyga unikalny indeks na `(customer_id, idempotency_key)` ([`OrdersService.place`](apps/orders/src/orders.service.ts)).
+`POST /orders` wymaga nagłówka `Idempotency-Key`. Klucz obowiązuje w obrębie klienta. Ten sam klient i klucz z tym samym body dostaje zamówienie utworzone za pierwszym razem (200 zamiast 201). Z innym body to błąd klienta i dostaje 409. Gdy identyczne żądania przyjdą naraz, wyścig rozstrzyga unikalny indeks na `(customer_id, idempotency_key)` ([`OrdersService.place`](apps/orders/src/orders.service.ts)). [Test sagi](test/saga.int-spec.ts) wysyła osiem takich żądań równolegle i dostaje jedno zamówienie.
 
 ### Klient Kafki
 
@@ -136,6 +136,7 @@ Usługi korzystają z [`@confluentinc/kafka-javascript`](https://github.com/conf
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Czy saga podejmuje dobrą decyzję dla każdego stanu i wejścia? | [Testy jednostkowe `decide`](apps/orders/src/saga.spec.ts)                                                 |
 | Czy dwóch kupujących może wziąć tę samą ostatnią sztukę?      | [200 równoległych rezerwacji na prawdziwym PostgreSQL](test/inventory-concurrency.int-spec.ts)             |
+| Czy dwie instancje relay publikują w złej kolejności?         | [Dwa relaye czytające jedną bazę](test/outbox-and-dead-letters.int-spec.ts)                                |
 | Czy po awarii zdarzenie ginie albo działa dwa razy?           | [Relay zabity między publikacją a commitem, potem inbox](test/outbox-and-dead-letters.int-spec.ts)         |
 | Czy zatruta wiadomość zatrzymuje konsumenta?                  | [Test dead-letter z zawodzącym handlerem i niepoprawnym JSON-em](test/outbox-and-dead-letters.int-spec.ts) |
 | Czy trzy usługi zgadzają się co do każdego wyniku?            | [Test sagi: trzy aplikacje NestJS, PostgreSQL i Kafka w Testcontainers](test/saga.int-spec.ts)             |
@@ -158,7 +159,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 ## Ograniczenia
 
 - Lokalnie jest jeden broker Kafki i jeden serwer PostgreSQL. Replikacja, przenoszenie partycji i przełączanie awaryjne nie są jeszcze sprawdzane.
-- Operator płatności jest atrapą. Prawdziwego wywoływałbym poza transakcją bazy i zapisywał wynik w drugim kroku.
+- Operator płatności jest atrapą wywoływaną wewnątrz konsumenta płatności i transakcji bazy. Prawdziwego wywoływałbym poza transakcją i zapisywał wynik w drugim kroku. Atrapa pamięta klucze idempotencji w pamięci, więc obciążenie przerwane przed commitem mogłoby się powtórzyć po restarcie usługi płatności. Prawdziwy operator trzyma te klucze u siebie.
 - Wyprzedaż w demo pokazuje poprawność, nie przepustowość. Testy obciążeniowe z zapisanymi wynikami przyjdą w kolejnym etapie.
 - Nie ma jeszcze uwierzytelniania. Endpoint ustawiający stan magazynu to narzędzie operatora na potrzeby demo.
 

@@ -16,7 +16,7 @@ describe('outbox relay and dead letters', () => {
   beforeAll(async () => {
     ;[pg, kafkaContainer] = await Promise.all([startPostgres(), startKafka()])
     kafka = createKafka('test', kafkaContainer.brokers)
-    await ensureTopics(kafka, ['relay.test', 'poison.test', dlqTopic('poison.test')], 1)
+    await ensureTopics(kafka, ['relay.test', 'relay.pair.test', 'poison.test', dlqTopic('poison.test')], 1)
     db = createDb(pg.url('orders'))
   })
 
@@ -58,6 +58,25 @@ describe('outbox relay and dead letters', () => {
       })
     }
     expect(effects).toBe(2)
+  })
+
+  it('keeps insert order when two relay instances poll the same database', async () => {
+    const orderId = randomUUID()
+    const events = Array.from({ length: 30 }, () => createEvent('OrderConfirmed@1', 'orders', { orderId }))
+    for (const event of events) await inTransaction(db)((tx) => appendToOutbox(tx, 'relay.pair.test', [event]))
+
+    const publisher = new KafkaEventPublisher(kafka)
+    const relays = [1, 2].map(() => new OutboxRelay(inTransaction(db), publisher, { batchSize: 4 }))
+    let published = 0
+    while ((await db.outboxEvent.count({ where: { topic: 'relay.pair.test', publishedAt: null } })) > 0) {
+      const counts = await Promise.all(relays.map((relay) => relay.relayOnce()))
+      published += counts.reduce((a, b) => a + b, 0)
+    }
+    await publisher.disconnect()
+
+    expect(published).toBe(30)
+    const received = await readTopic(kafka, 'relay.pair.test', 30)
+    expect(received.map((m) => (JSON.parse(m.value) as Envelope).id)).toEqual(events.map((e) => e.id))
   })
 
   it('sends a failing message to the dead-letter topic after the last attempt, and garbage at once', async () => {

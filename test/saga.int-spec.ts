@@ -100,6 +100,16 @@ describe('order saga across three services', () => {
     expect(conflict.status).toBe(409)
   })
 
+  it('creates one order when the same request arrives several times at once', async () => {
+    const key = randomUUID()
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () => place('cust-double-click', [{ sku: 'mugs', quantity: 1 }], key)),
+    )
+    expect(new Set(responses.map((r) => r.body.id)).size).toBe(1)
+    expect(responses.filter((r) => r.status === 201)).toHaveLength(1)
+    expect(responses.filter((r) => r.status === 200)).toHaveLength(7)
+  })
+
   it('rejects an order without stock and charges nothing', async () => {
     await setStock('kitchen-timer', 1)
     const { body } = await place('cust-late', [{ sku: 'kitchen-timer', quantity: 2 }])

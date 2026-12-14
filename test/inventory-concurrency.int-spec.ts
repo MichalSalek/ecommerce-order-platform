@@ -60,6 +60,32 @@ describe('inventory under contention', () => {
     expect((await db.stock.findUniqueOrThrow({ where: { sku: 'line-a' } })).available).toBe(5)
   })
 
+  it('does not deadlock when orders list the same products in opposite order', async () => {
+    await db.stock.createMany({
+      data: [
+        { sku: 'pair-a', available: 1000 },
+        { sku: 'pair-b', available: 1000 },
+      ],
+    })
+    const order = (first: string, second: string) =>
+      createEvent('OrderPlaced@1', 'orders', {
+        orderId: randomUUID(),
+        customerId: 'cust-pairs',
+        items: [
+          { sku: first, quantity: 1, unitPriceCents: 100 },
+          { sku: second, quantity: 1, unitPriceCents: 100 },
+        ],
+        totalCents: 200,
+      })
+    const events = Array.from({ length: 100 }, (_, i) =>
+      i % 2 === 0 ? order('pair-a', 'pair-b') : order('pair-b', 'pair-a'),
+    )
+    const results = await Promise.all(events.map((event) => reservations.reserve(event)))
+    expect(results.every((r) => r === 'reserved')).toBe(true)
+    const left = await db.stock.findMany({ where: { sku: { in: ['pair-a', 'pair-b'] } }, orderBy: { sku: 'asc' } })
+    expect(left.map((s) => s.available)).toEqual([900, 900])
+  })
+
   it('ignores a redelivered reservation and releases stock only once', async () => {
     await db.stock.create({ data: { sku: 'redelivered', available: 3 } })
     const event = placed('redelivered', 2)

@@ -85,7 +85,7 @@ The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `
 
 A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack).
 
-`GET /health` reports ready only when the database answers and the service's Kafka consumer has joined its group; `GET /health/live` only says the process is up. Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out.
+`GET /health` reports ready only when the database answers and the service's Kafka consumer has been given its partitions since start; `GET /health/live` only says the process is up ([`HealthController`](apps/orders/src/health.controller.ts), [tests](apps/orders/src/health.controller.spec.ts)). Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out. Readiness does not follow a later broker outage: the client reconnects by itself, and taking the HTTP API out of rotation on every rebalance would do more harm.
 
 ## Design decisions
 
@@ -97,7 +97,7 @@ A customer id starting with `declined` gets a declined card, and one starting wi
 
 **What it gives:** no lost events. The price is that an event can be published twice: if the process dies after Kafka accepted a batch but before the commit, the batch goes out again. [This test](test/outbox-and-dead-letters.int-spec.ts) kills the relay at exactly that point.
 
-NestJS ships a transactional outbox package; I wrote this one by hand to show the mechanism, and polling keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the polling delay and the extra queries.
+NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)); I wrote this one by hand to show the mechanism, and polling keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the polling delay and the extra queries.
 
 ### Receiving a message twice
 
@@ -111,7 +111,7 @@ NestJS ships a transactional outbox package; I wrote this one by hand to show th
 
 **What usually happens:** read the stock, check it, write the new value. Two requests read "1 left" at the same moment and both sell it.
 
-**What happens here:** a reservation is one conditional statement per line, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL locks the row and re-checks the condition against the committed value, so the decrement either happens on a sufficient stock or not at all. All lines of an order are reserved in one transaction, locked in SKU order so that two orders sharing products cannot deadlock. A `CHECK (available >= 0)` constraint is the last line of defence.
+**What happens here:** a reservation is one conditional statement per line, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL locks the row and re-checks the condition against the committed value, so the decrement either happens on a sufficient stock or not at all. All lines of an order are reserved in one transaction, locked in SKU order so that two orders sharing products cannot deadlock; the test sends 100 two-line orders that list the same products in opposite order. A `CHECK (available >= 0)` constraint is the last line of defence.
 
 **What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the next stage measures that and puts a Redis gate in front of it.
 
@@ -137,7 +137,7 @@ NestJS ships a transactional outbox package; I wrote this one by hand to show th
 
 **What happens here:** the consumer retries in place with exponential backoff, five attempts by default. Then the message goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it.
 
-**What it gives:** the order of events per order is kept and nothing disappears silently. The cost is head-of-line blocking while a message is retried, which is fine for these short database operations. Slow work such as sending e-mail belongs on a work queue with per-message retries; that is where RabbitMQ comes in, in a later stage.
+**What it gives:** the order of events per order is kept and nothing disappears silently. Partitions are consumed in parallel, so a slow or failing message holds back only its own partition, one sixth of the orders. That cost is acceptable for short database operations; it is why the fake card payment inside the payments consumer is a limit of this stage (see Limits), and why slow work such as sending e-mail belongs on a work queue with per-message retries. That is where RabbitMQ comes in, in a later stage.
 
 ### Event contracts
 
@@ -145,7 +145,7 @@ Events are versioned (`OrderPlaced@1`) and validated with Zod on both ends ([`ev
 
 ### Retrying a request: Idempotency-Key
 
-`POST /orders` requires an `Idempotency-Key` header. The same key with the same body returns the order created the first time (200 instead of 201); the same key with a different body is a client bug and gets 409. A unique index on `(customer_id, idempotency_key)` settles the race when two identical requests arrive at once ([`OrdersService.place`](apps/orders/src/orders.service.ts)).
+`POST /orders` requires an `Idempotency-Key` header. Keys are scoped to the customer. The same customer and key with the same body returns the order created the first time (200 instead of 201); with a different body it is a client bug and gets 409. A unique index on `(customer_id, idempotency_key)` settles the race when identical requests arrive at once ([`OrdersService.place`](apps/orders/src/orders.service.ts)); [the saga test](test/saga.int-spec.ts) sends eight of them in parallel and gets one order.
 
 ### The Kafka client
 
@@ -157,6 +157,7 @@ The services use [`@confluentinc/kafka-javascript`](https://github.com/confluent
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                               |
 | Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)      |
+| Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                          |
 | Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)  |
 | Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts) |
 | Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)        |
@@ -179,7 +180,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 ## Limits
 
 - One Kafka broker and one PostgreSQL server locally; replication, partition reassignment and failover are not exercised yet.
-- The payment provider is a fake. A real one would be called outside the database transaction, with the result recorded in a second step.
+- The payment provider is a fake, called inside the payments consumer and the database transaction. A real one would be called outside the transaction, with the result recorded in a second step. The fake remembers its idempotency keys in memory, so a charge interrupted before its commit could be repeated after a restart of payments; a real provider keeps those keys on its side.
 - The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
 - No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
 

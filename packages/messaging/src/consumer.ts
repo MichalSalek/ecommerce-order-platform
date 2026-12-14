@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common'
-import { type AnyEnvelope, ContractError, dlqTopic, parseEvent } from '@eop/contracts'
+import { type AnyEnvelope, ContractError, dlqTopic, PARTITIONS, parseEvent } from '@eop/contracts'
 import kafkaClient from '@confluentinc/kafka-javascript'
 import type { Kafka } from './kafka.js'
 
@@ -10,14 +10,17 @@ export interface ConsumerOptions {
   topics: readonly string[]
   maxAttempts?: number
   backoffMs?: number
+  /** Partitions handled at the same time; the client's default is one for all of them. */
+  concurrency?: number
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Retries happen in place, so a failing message holds back the rest of its partition until it
-// succeeds or goes to the dead-letter topic. That keeps the per-order event order intact, at the
-// cost of head-of-line blocking; work that may be slow for long (sending e-mail) belongs on a
-// work queue instead.
+// Partitions are handled in parallel, messages within one partition one after another. Retries
+// happen in place, so a failing or slow message holds back the rest of its partition (and only
+// that partition) until it succeeds or goes to the dead-letter topic. That keeps the per-order
+// event order intact, at the cost of head-of-line blocking; work that may be slow for long
+// (sending e-mail) belongs on a work queue instead.
 export class EventConsumer {
   private readonly logger: Logger
   private readonly consumer: ReturnType<Kafka['consumer']>
@@ -45,8 +48,10 @@ export class EventConsumer {
     this.backoffMs = options.backoffMs ?? 200
   }
 
-  // True once this member has joined its group, even when it got no partitions (more instances
-  // than partitions), so a spare instance still counts as ready.
+  // True from the first assignment until stop(), even when the member got no partitions (more
+  // instances than partitions), so a spare instance still counts as ready. It does not follow a
+  // later loss of the broker: the client reconnects by itself, and flipping readiness on every
+  // rebalance would take the HTTP API out of rotation for nothing.
   get ready(): boolean {
     return this.assigned
   }
@@ -56,6 +61,7 @@ export class EventConsumer {
     await this.consumer.connect()
     await this.consumer.subscribe({ topics: [...this.options.topics] })
     await this.consumer.run({
+      partitionsConsumedConcurrently: this.options.concurrency ?? PARTITIONS,
       eachMessage: async ({ topic, partition, message }) => {
         const value = message.value ?? Buffer.alloc(0)
         let event: AnyEnvelope
@@ -110,6 +116,7 @@ export class EventConsumer {
   }
 
   async stop(): Promise<void> {
+    this.assigned = false
     await this.consumer.disconnect()
     await this.dlq.disconnect()
   }
