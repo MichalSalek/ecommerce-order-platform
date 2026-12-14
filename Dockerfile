@@ -3,7 +3,8 @@
 FROM node:24-bookworm-slim AS base
 # Prisma picks its migration engine by the OpenSSL it finds at install time, so install and
 # runtime stages must agree.
-RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl \
+  && rm -rf /var/lib/apt/lists/*
 
 FROM base AS deps
 WORKDIR /repo
@@ -29,10 +30,16 @@ RUN npm ci --omit=dev
 FROM base
 ARG APP
 ENV NODE_ENV=production
+# No update check against the Prisma servers at start-up.
+ENV CHECKPOINT_DISABLE=1
 WORKDIR /repo
 COPY --from=prod-deps /repo/node_modules node_modules
 COPY --from=build /repo/packages packages
 COPY --from=build /repo/apps/${APP} apps/${APP}
+# Nothing is installed at runtime: drop the package managers and the tools that only unpack the
+# Kafka client's native build during npm ci, so the image carries no code it never runs.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+  /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg node_modules/tar node_modules/@mapbox/node-pre-gyp
 WORKDIR /repo/apps/${APP}
 USER node
 CMD ["node", "dist/main.js"]

@@ -24,7 +24,6 @@
     "demo": "node scripts/demo.ts"
   },
   "devDependencies": {
-    "@testcontainers/kafka": "^12.2.2",
     "@testcontainers/postgresql": "^12.2.2",
     "@types/express": "^5.0.6",
     "@types/node": "^24.0.0",
@@ -40,5 +39,8 @@
   "allowScripts": {
     "@confluentinc/kafka-javascript@1.11.1": true,
     "@prisma/engines@7.10.1": true
+  },
+  "overrides": {
+    "effect": "^3.22.1"
   }
 }

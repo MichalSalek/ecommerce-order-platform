@@ -50,11 +50,11 @@ services:
     <<: *service
     build: { context: ., args: { APP: orders } }
     image: order-platform/orders:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
       KAFKA_BROKERS: kafka:9092
-      ORDER_TIMEOUT_MS: '5000'
+      ORDER_TIMEOUT_MS: ${ORDER_TIMEOUT_MS:-5000}
     ports: ['3001:3001']
     healthcheck:
       test:
@@ -71,7 +71,7 @@ services:
     <<: *service
     build: { context: ., args: { APP: inventory } }
     image: order-platform/inventory:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/inventory
       KAFKA_BROKERS: kafka:9092
@@ -91,7 +91,7 @@ services:
     <<: *service
     build: { context: ., args: { APP: payments } }
     image: order-platform/payments:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/payments
       KAFKA_BROKERS: kafka:9092
