@@ -19,6 +19,8 @@ describe('isTransient', () => {
     expect(isTransient({ cause: { kind: 'postgres', code: '57P01' } })).toBe(true)
     expect(isTransient({ cause: { originalCode: '40001' } })).toBe(true)
     expect(isTransient(Object.assign(new Error('connect'), { code: 'ECONNREFUSED' }))).toBe(true)
+    expect(isTransient(new Error('Connection terminated unexpectedly'))).toBe(true)
+    expect(isTransient({ cause: new Error('Connection terminated unexpectedly') })).toBe(true)
   })
 
   it('treats bugs and bad data as permanent', () => {

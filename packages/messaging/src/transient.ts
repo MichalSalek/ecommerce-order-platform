@@ -17,6 +17,9 @@ const ADAPTER_KINDS = new Set([
 // PostgreSQL SQLSTATE: connection exceptions, operator intervention (shutdown, crash recovery),
 // too many connections, serialization failure, deadlock.
 const SQLSTATE = /^(08...|57P0[1-3]|53300|40001|40P01)$/
+// node-postgres reports a connection the server dropped with a plain Error and no code.
+const PG_MESSAGES =
+  /^(Connection terminated|Client has encountered a connection error|timeout exceeded when trying to connect)/
 const NODE_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -43,5 +46,6 @@ export function isTransient(error: unknown, depth = 0): boolean {
   if (typeof e.kind === 'string' && ADAPTER_KINDS.has(e.kind)) return true
   if (e.kind === 'postgres' && typeof e.code === 'string' && SQLSTATE.test(e.code)) return true
   if (typeof e.originalCode === 'string' && SQLSTATE.test(e.originalCode)) return true
+  if (error instanceof Error && e.code === undefined && PG_MESSAGES.test(error.message)) return true
   return isTransient(e.meta?.driverAdapterError, depth + 1) || isTransient(e.cause, depth + 1)
 }

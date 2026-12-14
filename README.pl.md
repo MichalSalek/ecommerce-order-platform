@@ -239,6 +239,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 - Ruch wewnątrz klastra nie jest szyfrowany (listener Kafki bez TLS, bez service mesh).
 - Operator płatności jest atrapą. Trzyma klucze idempotencji w pamięci jednego procesu, więc po wznowieniu obciążenia po awarii albo w innej replice pieniądze zostałyby pobrane drugi raz. Prawdziwy operator trzyma te klucze u siebie.
 - Każdy pod oznaczony jako część platformy może publikować do każdego topiku: Kafka nie ma jeszcze uwierzytelniania ani ACL.
+- W v0.2.1 zmienił się sposób zapisu obciążenia w płatnościach. Pody v0.2.0 nie znają nowych stanów, więc działające wydanie v0.2.0 aktualizuje się po zatrzymaniu płatności ([migracja 0002](apps/payments/prisma/migrations/0002_charge_outside_transaction/migration.sql)). Nowej instalacji to nie dotyczy.
 - Wyprzedaż w demo pokazuje poprawność, nie przepustowość. Testy obciążeniowe z zapisanymi wynikami przyjdą w kolejnym etapie.
 - Nie ma jeszcze uwierzytelniania. Endpoint ustawiający stan magazynu to narzędzie operatora na potrzeby demo.
 

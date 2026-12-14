@@ -87,13 +87,16 @@ export class EventConsumer {
           await this.deadLetter(topic, partition, message.offset, value, message.key, error, 1)
           return
         }
+        // Only permanent failures count towards maxAttempts, so a long outage does not use them up.
+        let failures = 0
         for (let attempt = 1; ; attempt++) {
           try {
             await this.handler(event)
             return
           } catch (error) {
             const transient = !(error instanceof ContractError) && isTransient(error)
-            if (!transient && (error instanceof ContractError || attempt >= this.maxAttempts)) {
+            if (!transient) failures++
+            if (!transient && (error instanceof ContractError || failures >= this.maxAttempts)) {
               await this.deadLetter(topic, partition, message.offset, value, message.key, error, attempt)
               return
             }

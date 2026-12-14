@@ -260,6 +260,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 - Traffic inside the cluster is not encrypted (plain Kafka listener, no service mesh).
 - The payment provider is a fake. It remembers its idempotency keys in the memory of one process, so a charge resumed after a crash, or by another replica, would be taken again; a real provider keeps those keys on its side.
 - Any pod labelled as part of the platform can publish to any topic: Kafka has no authentication or ACLs yet.
+- v0.2.1 changed how payments record a charge. Pods of v0.2.0 do not know the new states, so a running v0.2.0 release is upgraded with payments stopped first ([migration 0002](apps/payments/prisma/migrations/0002_charge_outside_transaction/migration.sql)); fresh installs are not affected.
 - The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
 - No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
 

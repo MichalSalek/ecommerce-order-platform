@@ -125,8 +125,10 @@ describe('outbox relay and dead letters', () => {
       kafka,
       { groupId: 'outage-test', topics: ['outage.test'], maxAttempts: 2, backoffMs: 10 },
       async (received) => {
-        // Prisma's shape for a database that does not answer.
+        // Prisma's shape for a database that does not answer, then one permanent failure: it
+        // must not be dead-lettered at once because the outage used up the attempts.
         if (++calls <= 5) throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
+        if (calls === 6) throw new Error('constraint violated')
         handled.push(received.id)
       },
     )
@@ -138,7 +140,7 @@ describe('outbox relay and dead letters', () => {
     await consumer.stop()
 
     expect(handled).toEqual([event.id])
-    expect(calls).toBe(6)
+    expect(calls).toBe(7)
     const admin = kafka.admin()
     await admin.connect()
     const offsets = await admin.fetchTopicOffsets(dlqTopic('outage.test'))
