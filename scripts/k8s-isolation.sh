@@ -5,7 +5,7 @@
 # (their ingress policies), while Kafka lets it in.
 set -euo pipefail
 image=$(kubectl -n shop get deploy orders -o jsonpath='{.spec.template.spec.containers[0].image}')
-orders=$(kubectl -n shop get pod -l app.kubernetes.io/name=orders,app.kubernetes.io/component=api -o name | head -1)
+orders=pod/$(kubectl -n shop get pod -l app.kubernetes.io/name=orders,app.kubernetes.io/component=api -o jsonpath='{.items[0].metadata.name}')
 kubectl -n shop delete pod isolation-probe --ignore-not-found --wait >/dev/null
 kubectl -n shop run isolation-probe --image="$image" --image-pull-policy=IfNotPresent --restart=Never \
   --labels=app.kubernetes.io/part-of=order-platform --command -- sleep 300 >/dev/null

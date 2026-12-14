@@ -3,7 +3,14 @@
 # crashes a payments container with SIGKILL on its node, so it gets no chance to leave the
 # consumer group, and waits until every deployment is available again.
 set -euo pipefail
-pod() { kubectl -n shop get pod -l "app.kubernetes.io/name=$1,app.kubernetes.io/component=api" -o name | head -1; }
+# jsonpath rather than `| head -1`: with pipefail, head closing the pipe early fails the script
+# (exit 141) whenever the autoscaler has added enough pods to fill the pipe.
+pod() {
+  local name
+  name=$(kubectl -n shop get pod -l "app.kubernetes.io/name=$1,app.kubernetes.io/component=api" \
+    -o jsonpath='{.items[0].metadata.name}')
+  echo "pod/$name"
+}
 kubectl -n shop delete "$(pod orders)" --wait=false
 sleep 5
 kubectl -n shop delete "$(pod inventory)" --wait=false
