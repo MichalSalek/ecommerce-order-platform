@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common'
 import { type AnyEnvelope, ContractError, dlqTopic, PARTITIONS, parseEvent } from '@eop/contracts'
 import kafkaClient from '@confluentinc/kafka-javascript'
 import type { Kafka } from './kafka.js'
+import { isTransient } from './transient.js'
 
 export type EventHandler = (event: AnyEnvelope) => Promise<void>
 
@@ -15,12 +16,18 @@ export interface ConsumerOptions {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const MAX_BACKOFF_MS = 5_000
+
+class Stopping extends Error {}
 
 // Partitions are handled in parallel, messages within one partition one after another. Retries
 // happen in place, so a failing or slow message holds back the rest of its partition (and only
 // that partition) until it succeeds or goes to the dead-letter topic. That keeps the per-order
 // event order intact, at the cost of head-of-line blocking; work that may be slow for long
-// (sending e-mail) belongs on a work queue instead.
+// (sending e-mail) belongs on a work queue instead. A message that fails maxAttempts times goes
+// to the dead-letter topic, except when the error is transient (database or network away): that
+// one is retried until it passes or the consumer stops, and then the next owner of the partition
+// gets the message again.
 export class EventConsumer {
   private readonly logger: Logger
   private readonly consumer: ReturnType<Kafka['consumer']>
@@ -28,6 +35,7 @@ export class EventConsumer {
   private readonly maxAttempts: number
   private readonly backoffMs: number
   private assigned = false
+  private stopping = false
 
   constructor(
     kafka: Kafka,
@@ -40,8 +48,8 @@ export class EventConsumer {
         groupId: options.groupId,
         fromBeginning: true,
         autoCommit: true,
-        // A crashed member keeps its partitions until the session times out. The default 45 s
-        // stalls those partitions far past the order timeout; 10 s shortens the gap.
+        // A crashed member keeps its partitions until the session times out. This client's
+        // default of 30 s stalls those partitions far past the order timeout; 10 s shortens the gap.
         sessionTimeout: 10_000,
         heartbeatInterval: 3_000,
       },
@@ -84,12 +92,17 @@ export class EventConsumer {
             await this.handler(event)
             return
           } catch (error) {
-            if (error instanceof ContractError || attempt >= this.maxAttempts) {
+            const transient = !(error instanceof ContractError) && isTransient(error)
+            if (!transient && (error instanceof ContractError || attempt >= this.maxAttempts)) {
               await this.deadLetter(topic, partition, message.offset, value, message.key, error, attempt)
               return
             }
-            this.logger.warn(`${event.name} ${event.id} failed (attempt ${attempt}): ${String(error)}`)
-            await sleep(this.backoffMs * 2 ** (attempt - 1))
+            // Throwing leaves the offset uncommitted, so the next owner of the partition retries.
+            if (this.stopping) throw new Stopping(`${event.name} ${event.id} left for the next owner`)
+            this.logger.warn(
+              `${event.name} ${event.id} failed (attempt ${attempt}${transient ? ', transient' : ''}): ${String(error)}`,
+            )
+            await sleep(Math.min(this.backoffMs * 2 ** (attempt - 1), MAX_BACKOFF_MS))
           }
         }
       },
@@ -125,6 +138,7 @@ export class EventConsumer {
 
   async stop(): Promise<void> {
     this.assigned = false
+    this.stopping = true
     await this.consumer.disconnect()
     await this.dlq.disconnect()
   }

@@ -12,9 +12,12 @@ export interface RuntimeOptions {
   jobs?: { name: string; everyMs: number; run: () => Promise<unknown> }[]
 }
 
+const FLUSH_MS = 5_000
+
 // Everything that moves events in and out of one service: the outbox relay, the consumer and the
 // periodic jobs. Stopping happens in reverse: no new messages first, then the jobs, then the relay
-// flushes what was already committed, so a rolling restart loses nothing.
+// flushes what was already committed. The services call stop() from onApplicationShutdown, which
+// Nest runs after the HTTP server has closed, so no request can add to the outbox after the flush.
 export class EventRuntime {
   private readonly logger: Logger
   private readonly publisher: KafkaEventPublisher
@@ -59,11 +62,23 @@ export class EventRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true
-    await this.consumer.stop()
+    try {
+      await this.consumer.stop()
+    } catch (error) {
+      this.logger.error(`consumer did not stop cleanly: ${String(error)}`)
+    }
     for (const timer of this.timers) clearInterval(timer)
     await Promise.all(this.inFlight)
     await this.relay.stop()
-    await this.relay.relayOnce().catch(() => 0)
-    await this.publisher.disconnect()
+    // Publish what is already committed, batch after batch, while the grace period allows. What is
+    // left stays in the table for the next instance: nothing is lost, it only leaves later.
+    const deadline = Date.now() + FLUSH_MS
+    try {
+      while (Date.now() < deadline && (await this.relay.relayOnce()) > 0);
+    } catch (error) {
+      this.logger.warn(`outbox flush stopped, the rest is left for the next instance: ${String(error)}`)
+    } finally {
+      await this.publisher.disconnect()
+    }
   }
 }

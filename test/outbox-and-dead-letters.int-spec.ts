@@ -4,7 +4,7 @@ import { claimInbox, createKafka, EventConsumer, ensureTopics, type Kafka, Kafka
 import { appendToOutbox, OutboxRelay } from '@eop/outbox'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createDb, type Db, inTransaction } from '../apps/orders/src/db.js'
-import { startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
+import { eventually, startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
 import { readTopic } from './support/kafka.js'
 
 describe('outbox relay and dead letters', () => {
@@ -16,7 +16,11 @@ describe('outbox relay and dead letters', () => {
   beforeAll(async () => {
     ;[pg, kafkaContainer] = await Promise.all([startPostgres(), startKafka()])
     kafka = createKafka('test', kafkaContainer.brokers)
-    await ensureTopics(kafka, ['relay.test', 'relay.pair.test', 'poison.test', dlqTopic('poison.test')], 1)
+    await ensureTopics(
+      kafka,
+      ['relay.test', 'relay.pair.test', 'poison.test', dlqTopic('poison.test'), 'outage.test', dlqTopic('outage.test')],
+      1,
+    )
     db = createDb(pg.url('orders'))
   })
 
@@ -107,5 +111,38 @@ describe('outbox relay and dead letters', () => {
     expect(byAttempts['3']?.headers['dlq-error']).toContain('downstream is down')
     expect(byAttempts['1']?.headers['dlq-error']).toContain('not JSON')
     expect(byAttempts['1']?.headers['dlq-source']).toMatch(/^poison\.test\/0\/\d+$/)
+  })
+
+  it('keeps retrying past the last attempt while the database is unreachable', async () => {
+    const publisher = new KafkaEventPublisher(kafka)
+    const event = createEvent('OrderConfirmed@1', 'orders', { orderId: randomUUID() })
+    await publisher.publish('outage.test', [event])
+    await publisher.disconnect()
+
+    let calls = 0
+    const handled: string[] = []
+    const consumer = new EventConsumer(
+      kafka,
+      { groupId: 'outage-test', topics: ['outage.test'], maxAttempts: 2, backoffMs: 10 },
+      async (received) => {
+        // Prisma's shape for a database that does not answer.
+        if (++calls <= 5) throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
+        handled.push(received.id)
+      },
+    )
+    await consumer.start()
+    await eventually(
+      async () => handled,
+      (ids) => ids.length === 1,
+    )
+    await consumer.stop()
+
+    expect(handled).toEqual([event.id])
+    expect(calls).toBe(6)
+    const admin = kafka.admin()
+    await admin.connect()
+    const offsets = await admin.fetchTopicOffsets(dlqTopic('outage.test'))
+    await admin.disconnect()
+    expect(offsets.every((p) => p.high === '0')).toBe(true)
   })
 })

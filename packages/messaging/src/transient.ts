@@ -1,0 +1,47 @@
+// Errors that say "the database or the network is not there right now", as opposed to "this
+// message cannot be handled". A transient error is retried until it passes: sending a
+// compensation (release stock, refund) to the dead-letter topic because the database restarted
+// for ten seconds would leave the saga half undone.
+
+// Prisma: cannot reach the server, timed out, closed the connection, pool exhausted, transaction
+// could not start or expired.
+const PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024', 'P2028'])
+// Driver adapter error kinds that mean the connection, not the query, failed.
+const ADAPTER_KINDS = new Set([
+  'DatabaseNotReachable',
+  'ConnectionClosed',
+  'SocketTimeout',
+  'TooManyConnections',
+  'TransactionWriteConflict',
+])
+// PostgreSQL SQLSTATE: connection exceptions, operator intervention (shutdown, crash recovery),
+// too many connections, serialization failure, deadlock.
+const SQLSTATE = /^(08...|57P0[1-3]|53300|40001|40P01)$/
+const NODE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+])
+
+interface ErrorLike {
+  code?: unknown
+  kind?: unknown
+  originalCode?: unknown
+  cause?: unknown
+  meta?: { driverAdapterError?: unknown }
+}
+
+export function isTransient(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== 'object' || depth > 5) return false
+  const e = error as ErrorLike
+  if (typeof e.code === 'string' && (PRISMA_CODES.has(e.code) || NODE_CODES.has(e.code) || SQLSTATE.test(e.code)))
+    return true
+  if (typeof e.kind === 'string' && ADAPTER_KINDS.has(e.kind)) return true
+  if (e.kind === 'postgres' && typeof e.code === 'string' && SQLSTATE.test(e.code)) return true
+  if (typeof e.originalCode === 'string' && SQLSTATE.test(e.originalCode)) return true
+  return isTransient(e.meta?.driverAdapterError, depth + 1) || isTransient(e.cause, depth + 1)
+}

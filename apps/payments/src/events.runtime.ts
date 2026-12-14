@@ -1,4 +1,4 @@
-import { type BeforeApplicationShutdown, Inject, Injectable, type OnApplicationBootstrap } from '@nestjs/common'
+import { type OnApplicationShutdown, Inject, Injectable, type OnApplicationBootstrap } from '@nestjs/common'
 import { TOPICS } from '@eop/contracts'
 import { EventRuntime } from '@eop/outbox'
 import { CONFIG, type PaymentsConfig } from './config.js'
@@ -6,7 +6,7 @@ import { DB, type Db, inTransaction } from './db.js'
 import { Payments } from './payments.js'
 
 @Injectable()
-export class PaymentsEvents implements OnApplicationBootstrap, BeforeApplicationShutdown {
+export class PaymentsEvents implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly runtime: EventRuntime
 
   constructor(@Inject(DB) db: Db, @Inject(CONFIG) config: PaymentsConfig, payments: Payments) {
@@ -31,7 +31,7 @@ export class PaymentsEvents implements OnApplicationBootstrap, BeforeApplication
     return this.runtime.start()
   }
 
-  beforeApplicationShutdown(): Promise<void> {
+  onApplicationShutdown(): Promise<void> {
     return this.runtime.stop()
   }
 }

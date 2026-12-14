@@ -6,7 +6,8 @@ import { DB, type Db } from './db.js'
 const sku = z.string().min(1).max(64)
 
 // Read and set stock levels. Setting is an operator action used by the demo and the load tests to
-// prepare a flash sale; it is not exposed outside the cluster.
+// prepare a flash sale. There is no authentication yet, so on kind the gateway exposes it like
+// every other route (see Limits in the README).
 @ApiTags('stock')
 @Controller('stock')
 export class StockController {

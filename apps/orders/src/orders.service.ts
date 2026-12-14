@@ -6,6 +6,8 @@ import { CONFIG, type OrdersConfig } from './config.js'
 import { DB, type Db } from './db.js'
 import { Prisma } from './generated/prisma/client.js'
 
+const MAX_QUANTITY = 10
+
 export interface PlaceOrder {
   customerId: string
   items: { sku: string; quantity: number }[]
@@ -34,6 +36,9 @@ export class OrdersService {
   // instead of silently returning an order the client did not ask for.
   async place(key: string, request: PlaceOrder, now = new Date()): Promise<{ order: OrderView; created: boolean }> {
     const items = mergeItems(request.items)
+    // Lines of one SKU are merged, so the per-line limit of the event contract applies to the sum.
+    const tooMany = items.find((i) => i.quantity > MAX_QUANTITY)
+    if (tooMany) throw new UnprocessableEntityException(`at most ${MAX_QUANTITY} of ${tooMany.sku} per order`)
     const requestHash = hashRequest(request.customerId, items)
     const existing = await this.findByKey(request.customerId, key)
     if (existing) return { order: this.sameRequest(existing, requestHash), created: false }

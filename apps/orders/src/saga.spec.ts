@@ -24,6 +24,59 @@ describe('order saga', () => {
     expect(decide('RESERVED', { kind: 'Timeout' })).toMatchObject({ to: 'CANCELLED', reason: 'payment_timeout' })
   })
 
+  it('answers every state and input as listed', () => {
+    const inputs = {
+      InventoryReserved: { kind: 'InventoryReserved' },
+      InventoryRejected: { kind: 'InventoryRejected', reason: 'out_of_stock' },
+      PaymentSucceeded: { kind: 'PaymentSucceeded' },
+      PaymentFailed: { kind: 'PaymentFailed' },
+      Timeout: { kind: 'Timeout' },
+    } as const
+    const confirm = { to: 'CONFIRMED', emit: 'OrderConfirmed@1' }
+    const failed = { to: 'CANCELLED', reason: 'payment_failed', emit: 'OrderCancelled@1' }
+    const timedOut = { to: 'CANCELLED', reason: 'payment_timeout', emit: 'OrderCancelled@1' }
+    const table: Record<OrderStatus, Record<keyof typeof inputs, object | null>> = {
+      PENDING: {
+        InventoryReserved: { to: 'RESERVED' },
+        InventoryRejected: { to: 'REJECTED', reason: 'out_of_stock' },
+        PaymentSucceeded: confirm,
+        PaymentFailed: failed,
+        Timeout: timedOut,
+      },
+      RESERVED: {
+        InventoryReserved: null,
+        InventoryRejected: null,
+        PaymentSucceeded: confirm,
+        PaymentFailed: failed,
+        Timeout: timedOut,
+      },
+      CONFIRMED: {
+        InventoryReserved: null,
+        InventoryRejected: null,
+        PaymentSucceeded: null,
+        PaymentFailed: null,
+        Timeout: null,
+      },
+      REJECTED: {
+        InventoryReserved: null,
+        InventoryRejected: null,
+        PaymentSucceeded: null,
+        PaymentFailed: null,
+        Timeout: null,
+      },
+      CANCELLED: {
+        InventoryReserved: null,
+        InventoryRejected: null,
+        PaymentSucceeded: null,
+        PaymentFailed: null,
+        Timeout: null,
+      },
+    }
+    for (const [status, row] of Object.entries(table) as [OrderStatus, Record<keyof typeof inputs, object | null>][])
+      for (const [name, expected] of Object.entries(row) as [keyof typeof inputs, object | null][])
+        expect(decide(status, inputs[name]), `${status} + ${name}`).toEqual(expected)
+  })
+
   it('never leaves a final state', () => {
     const finals: OrderStatus[] = ['CONFIRMED', 'REJECTED', 'CANCELLED']
     const inputs = [

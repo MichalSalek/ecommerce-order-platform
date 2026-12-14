@@ -100,6 +100,14 @@ describe('order saga across three services', () => {
     expect(conflict.status).toBe(409)
   })
 
+  it('rejects lines of one SKU that add up to more than the per-line limit', async () => {
+    const { status } = await place('cust-split', [
+      { sku: 'mugs', quantity: 6 },
+      { sku: 'mugs', quantity: 6 },
+    ])
+    expect(status).toBe(422)
+  })
+
   it('creates one order when the same request arrives several times at once', async () => {
     const key = randomUUID()
     const responses = await Promise.all(
@@ -115,6 +123,8 @@ describe('order saga across three services', () => {
     const { body } = await place('cust-late', [{ sku: 'kitchen-timer', quantity: 2 }])
     expect(await settled(body.id)).toMatchObject({ status: 'REJECTED', reason: 'out_of_stock' })
     expect((await stock('kitchen-timer')).available).toBe(1)
+    // No reservation, so payments never hears of the order.
+    expect((await fetch(`${payments}/payments/${body.id}`)).status).toBe(404)
   })
 
   it('cancels on a declined card and gives the stock back', async () => {
@@ -136,10 +146,11 @@ describe('order saga across three services', () => {
       () => stock('walnut-board'),
       (s) => s.available === before,
     )
-    // The charge finishes after the cancellation; the payment is either refunded or never taken.
+    // The reservation reached payments first, so the charge was already in flight when the order
+    // timed out: it finishes and is refunded.
     await eventually(
       () => payment(body.id),
-      (p) => ['REFUNDED', 'SKIPPED'].includes(p.status),
+      (p) => p.status === 'REFUNDED',
       30_000,
     )
     expect((await order(body.id)).status).toBe('CANCELLED')

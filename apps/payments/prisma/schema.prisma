@@ -13,17 +13,22 @@ enum PaymentStatus {
   FAILED
   REFUNDED
   SKIPPED
+  CHARGING
+  REFUNDING
 }
 
 // One row per order, whichever event arrives first: a charge, a decline, or a cancellation that
-// came before the charge (then SKIPPED, and a later reservation event is not charged).
+// came before the charge (then SKIPPED, and a later reservation event is not charged). CHARGING and
+// REFUNDING mark a provider call in flight; see src/payments.ts.
 model Payment {
-  orderId     String        @id @map("order_id") @db.Uuid
-  paymentId   String?       @unique @map("payment_id") @db.Uuid
-  status      PaymentStatus
-  amountCents Int           @map("amount_cents")
-  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt   DateTime      @default(now()) @map("updated_at") @db.Timestamptz(3)
+  orderId         String        @id @map("order_id") @db.Uuid
+  paymentId       String?       @unique @map("payment_id") @db.Uuid
+  status          PaymentStatus
+  amountCents     Int           @map("amount_cents")
+  // A cancellation arrived while the charge was in flight: refund it once it succeeds.
+  cancelRequested Boolean       @default(false) @map("cancel_requested")
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(3)
 
   @@map("payment")
 }
