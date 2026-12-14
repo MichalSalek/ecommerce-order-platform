@@ -1,0 +1,118 @@
+name: order-platform
+
+x-service: &service
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    kafka:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+    ports: ['5433:5432']
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'platform']
+      interval: 2s
+      retries: 30
+
+  # Single-node Kafka in KRaft mode (no ZooKeeper). Containers use kafka:9092, the host uses
+  # localhost:9094.
+  kafka:
+    image: apache/kafka:4.4.0
+    ports: ['9094:9094']
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+    healthcheck:
+      test: ['CMD-SHELL', '/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null']
+      interval: 5s
+      retries: 30
+
+  orders:
+    <<: *service
+    build: { context: ., args: { APP: orders } }
+    image: order-platform/orders:local
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
+      KAFKA_BROKERS: kafka:9092
+      ORDER_TIMEOUT_MS: '5000'
+    ports: ['3001:3001']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3001/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 3s
+      retries: 40
+
+  inventory:
+    <<: *service
+    build: { context: ., args: { APP: inventory } }
+    image: order-platform/inventory:local
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/inventory
+      KAFKA_BROKERS: kafka:9092
+    ports: ['3002:3002']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3002/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 3s
+      retries: 40
+
+  payments:
+    <<: *service
+    build: { context: ., args: { APP: payments } }
+    image: order-platform/payments:local
+    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && node dist/main.js']
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/payments
+      KAFKA_BROKERS: kafka:9092
+    ports: ['3003:3003']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3003/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 3s
+      retries: 40
+
+  # Optional browser view of topics, messages and consumer lag: docker compose --profile tools up -d
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    profiles: [tools]
+    depends_on: [kafka]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    ports: ['8080:8080']

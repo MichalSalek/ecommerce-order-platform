@@ -1,0 +1,92 @@
+import { randomUUID } from 'node:crypto'
+import { createEvent, dlqTopic, type Envelope } from '@eop/contracts'
+import { claimInbox, createKafka, EventConsumer, ensureTopics, type Kafka, KafkaEventPublisher } from '@eop/messaging'
+import { appendToOutbox, OutboxRelay } from '@eop/outbox'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { createDb, type Db, inTransaction } from '../apps/orders/src/db.js'
+import { startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
+import { readTopic } from './support/kafka.js'
+
+describe('outbox relay and dead letters', () => {
+  let pg: TestPostgres
+  let kafkaContainer: TestKafka
+  let kafka: Kafka
+  let db: Db
+
+  beforeAll(async () => {
+    ;[pg, kafkaContainer] = await Promise.all([startPostgres(), startKafka()])
+    kafka = createKafka('test', kafkaContainer.brokers)
+    await ensureTopics(kafka, ['relay.test', 'poison.test', dlqTopic('poison.test')], 1)
+    db = createDb(pg.url('orders'))
+  })
+
+  afterAll(async () => {
+    await db?.$disconnect()
+    await Promise.all([pg?.container.stop(), kafkaContainer?.container.stop()])
+  })
+
+  it('publishes again after a crash between publish and commit, and the inbox absorbs the copy', async () => {
+    const events = [randomUUID(), randomUUID()].map((orderId) => createEvent('OrderConfirmed@1', 'orders', { orderId }))
+    await inTransaction(db)((tx) => appendToOutbox(tx, 'relay.test', events))
+
+    const publisher = new KafkaEventPublisher(kafka)
+    let crash = true
+    const crashingPublisher = {
+      async publish(topic: string, batch: readonly Envelope[]) {
+        await publisher.publish(topic, batch)
+        if (crash) {
+          crash = false
+          throw new Error('process killed after the broker accepted the batch')
+        }
+      },
+    }
+    const relay = new OutboxRelay(inTransaction(db), crashingPublisher)
+    await expect(relay.relayOnce()).rejects.toThrow('process killed')
+    expect(await db.outboxEvent.count({ where: { publishedAt: null } })).toBe(2)
+    expect(await relay.relayOnce()).toBe(2)
+    expect(await relay.relayOnce()).toBe(0)
+    await publisher.disconnect()
+
+    const received = await readTopic(kafka, 'relay.test', 4)
+    const ids = received.map((m) => (JSON.parse(m.value) as Envelope).id)
+    expect(ids.sort()).toEqual([...events.map((e) => e.id), ...events.map((e) => e.id)].sort())
+
+    let effects = 0
+    for (const id of ids) {
+      await inTransaction(db)(async (tx) => {
+        if (await claimInbox(tx, 'test-consumer', id)) effects++
+      })
+    }
+    expect(effects).toBe(2)
+  })
+
+  it('sends a failing message to the dead-letter topic after the last attempt, and garbage at once', async () => {
+    const publisher = new KafkaEventPublisher(kafka)
+    const event = createEvent('OrderConfirmed@1', 'orders', { orderId: randomUUID() })
+    await publisher.publish('poison.test', [event])
+    await publisher.disconnect()
+    const raw = kafka.producer()
+    await raw.connect()
+    await raw.send({ topic: 'poison.test', messages: [{ key: 'x', value: '{not json' }] })
+    await raw.disconnect()
+
+    let calls = 0
+    const consumer = new EventConsumer(
+      kafka,
+      { groupId: 'poison-test', topics: ['poison.test'], maxAttempts: 3, backoffMs: 10 },
+      async () => {
+        calls++
+        throw new Error('downstream is down')
+      },
+    )
+    await consumer.start()
+    const dead = await readTopic(kafka, dlqTopic('poison.test'), 2)
+    await consumer.stop()
+
+    expect(calls).toBe(3)
+    const byAttempts = Object.fromEntries(dead.map((m) => [m.headers['dlq-attempts'], m]))
+    expect(byAttempts['3']?.headers['dlq-error']).toContain('downstream is down')
+    expect(byAttempts['1']?.headers['dlq-error']).toContain('not JSON')
+    expect(byAttempts['1']?.headers['dlq-source']).toMatch(/^poison\.test\/0\/\d+$/)
+  })
+})
