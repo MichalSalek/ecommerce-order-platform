@@ -4,7 +4,7 @@
 
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
-To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://github.com/MichalSalek/ecommerce-agent-ai), które ma katalog i koszyk, ale nie ma składania zamówień, i korzysta z tych samych danych produktów. Nic tutaj nie działa na produkcji. Każde twierdzenie poniżej potwierdza test albo skrypt, który możesz uruchomić.
+To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://github.com/MichalSalek/ecommerce-agent-ai), które ma katalog i koszyk, ale nie ma składania zamówień, i korzysta z tych samych danych produktów. Nic tutaj nie działa na produkcji. Każde twierdzenie poniżej potwierdza test albo skrypt, który możesz uruchomić lokalnie w Docker Compose albo na lokalnym klastrze Kubernetes.
 
 | Jeśli chcesz zobaczyć...                          | Zacznij tutaj                                                                                                                                                         |
 | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -12,6 +12,7 @@ To projekt do portfolio. Uzupełnia moje [demo asystenta zakupowego AI](https://
 | Jak system nie sprzedaje więcej, niż ma           | [Rezerwacja](apps/inventory/src/reservations.ts) i [200 zamówień walczących o 10 sztuk](test/inventory-concurrency.int-spec.ts)                                       |
 | Jak zdarzenia wychodzą z usługi i do niej wchodzą | [Relay outboxa](packages/outbox/src/relay.ts), [inbox](packages/messaging/src/inbox.ts), [konsument z ponowieniami i dead-letter](packages/messaging/src/consumer.ts) |
 | Cały system w działaniu                           | [Test sagi end-to-end](test/saga.int-spec.ts) i [skrypt demo](scripts/demo.ts)                                                                                        |
+| Ten sam system na Kubernetesie                    | [Charty Helm](deploy/helm), [Terraform dla kind](deploy/terraform/kind) i [pipeline klastra](.github/workflows/k8s.yml)                                               |
 
 ## Droga zamówienia
 
@@ -65,6 +66,36 @@ Dokumentacja API w OpenAPI jest pod `http://localhost:3001/docs` (orders), `:300
 Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient o id zaczynającym się od `slow` ma płatność trwającą dłużej niż czas na zamówienie (w stosie Compose 5 sekund).
 
 `GET /health` zgłasza gotowość dopiero wtedy, gdy baza odpowiada, a konsument Kafki w usłudze dostał od startu swoje partycje. `GET /health/live` mówi tylko, że proces działa ([`HealthController`](apps/orders/src/health.controller.ts), [testy](apps/orders/src/health.controller.spec.ts)). Bez tego rozróżnienia świeżo uruchomiona instancja przyjmuje zamówienia, choć nikt jeszcze nie słucha odpowiedzi na nie, i w stosie Compose takie zamówienia kończą się przekroczeniem czasu. Endpoint gotowości nie reaguje na późniejszą awarię brokera: klient sam łączy się ponownie, a wyłączanie API HTTP z ruchu przy każdym rebalansie szkodziłoby bardziej.
+
+## Uruchomienie na Kubernetesie
+
+Potrzebne są Docker, Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl i Terraform 1.14 lub nowszy.
+
+```bash
+npm run k8s:up      # buduje obrazy, potem terraform apply: klaster, operatory, dane, usługi
+npm run k8s:demo    # to samo demo przez bramę pod http://localhost:8088
+npm run k8s:down    # terraform destroy
+```
+
+Jedno `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) tworzy klaster kind z węzłem sterującym i dwoma roboczymi, instaluje operatory przez Helm, a potem dwa charty z tego repozytorium: [`data`](deploy/helm/data) (Kafka i bazy) oraz [`order-platform`](deploy/helm/order-platform) (migracje, usługi, brama). Na moim komputerze trwa to około czterech minut. CI uruchamia ten sam kod przy każdej zmianie ([`k8s.yml`](.github/workflows/k8s.yml)).
+
+```mermaid
+flowchart LR
+    client([klient]) -->|localhost:8088| gw[Envoy Gateway<br/>HTTPRoute według ścieżki]
+    subgraph przestrzeń nazw shop
+      gw --> o[orders x2..5]
+      gw --> i[inventory x2..5]
+      gw --> p[payments x2..5]
+      o --> odb[(orders-db)]
+      i --> idb[(inventory-db)]
+      p --> pdb[(payments-db)]
+      o & i & p <--> k{{Kafka<br/>KafkaTopic}}
+    end
+    strimzi[operator Strimzi] -.zarządza.-> k
+    cnpg[operator CloudNativePG] -.zarządza.-> odb & idb & pdb
+```
+
+`export KUBECONFIG=deploy/terraform/kind/kubeconfig` daje dostęp przez kubectl, na przykład `kubectl -n shop get pods,hpa,pdb` albo `kubectl -n shop logs -l app.kubernetes.io/name=orders -f`.
 
 ## Decyzje projektowe
 
@@ -130,19 +161,59 @@ Zdarzenia mają wersje (`OrderPlaced@1`) i są walidowane Zodem po obu stronach 
 
 Usługi korzystają z [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript) opakowanego we własny, mały moduł ([`packages/messaging`](packages/messaging/src)). Transport Kafki wbudowany w NestJS opiera się na `kafkajs`, którego ostatnie wydanie ukazało się w lutym 2023. Producent jest idempotentny, więc ponowienie wewnątrz klienta nie zdubluje ani nie przestawi wiadomości w partycji.
 
+### Kafka i bazy na Kubernetesie: operatory zamiast ręcznych StatefulSetów
+
+**Jak zwykle bywa:** Kafka i PostgreSQL są instalowane z ogólnych chartów, topiki zakłada ta aplikacja, która wystartuje pierwsza, a przełączaniem awaryjnym, aktualizacjami i hasłami zajmują się własne skrypty.
+
+**Jak jest tutaj:** [Strimzi](https://strimzi.io/) uruchamia Kafkę w trybie KRaft, a [CloudNativePG](https://cloudnative-pg.io/) osobny klaster PostgreSQL dla każdej usługi. Kafka i bazy są zadeklarowane jako zasoby w [charcie `data`](deploy/helm/data/templates): `Kafka`, `KafkaNodePool`, `KafkaTopic` dla każdego topiku i topiku dead-letter oraz `Cluster` dla każdej bazy. Usługi nie zakładają już topików (`KAFKA_CREATE_TOPICS=false`), a adres bazy czytają z Secretu, który zapisuje operator.
+
+**Co to daje:** partycje, retencja i replikacja leżą w repozytorium obok kodu. Przy nowej instalacji `kafka.replicas: 3` daje każdemu topikowi trzy repliki i `min.insync.replicas` 2 (zmiana na działającym klastrze wymaga też przeniesienia partycji, którego ta konfiguracja nie obejmuje). Domyślnie, lokalnie i w CI, działa jeden broker, żeby całość zmieściła się na maszynie GitHuba.
+
+### Migracje przed nowym kodem
+
+**Jak zwykle bywa:** aplikacja migruje bazę przy starcie. Gdy naraz startują dwie repliki, obie próbują migrować, a nieudana migracja wygląda jak pętla restartów.
+
+**Jak jest tutaj:** [Job](deploy/helm/order-platform/templates/migrations.yaml) uruchamia `prisma migrate deploy` jako hook Helma `pre-install` i `pre-upgrade`. Nowe pody startują dopiero, gdy schemat jest gotowy, a nieudana migracja zatrzymuje wydanie, zanim zmieni się jakikolwiek pod. Migracje tylko dodają (expand, a contract w kolejnym wydaniu), bo w trakcie aktualizacji stare pody nadal obsługują ruch.
+
+### Zamykanie bez utraty pracy
+
+**Jak zwykle bywa:** Kubernetes wysyła SIGTERM, gdy load balancer wciąż kieruje ruch do poda, proces kończy się w połowie wiadomości i każde wdrożenie kosztuje kilka nieudanych żądań.
+
+**Jak jest tutaj:** każdy pod najpierw czeka pięć sekund w hooku `preStop`, żeby brama przestała kierować do niego ruch. Po SIGTERM aplikacja zatrzymuje konsumenta Kafki po bieżącej wiadomości, zatwierdza offsety i wysyła resztę outboxa ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Aktualizacja najpierw dodaje nowy pod, a dopiero potem usuwa stary (`maxUnavailable: 0`). Deployment zostawia liczbę replik autoskalerowi, więc aktualizacja nie zmniejsza usługi, którą autoskaler rozbudował. Nowy pod jest gotowy dopiero wtedy, gdy jego konsument dostał partycje, a PodDisruptionBudget zostawia co najmniej jeden pod każdej usługi przy opróżnianiu węzła. Pody działają bez roota i z systemem plików tylko do odczytu.
+
+**Co to daje:** [`under-load.ts`](scripts/under-load.ts) składa zamówienia przez bramę, dopóki trwa podane polecenie, i kończy się błędem, jeśli choć jedno żądanie nie dostało 201, choć jedno zamówienie nie dostało statusu CONFIRMED z jedną udaną płatnością albo stan magazynu nie spadł dokładnie o liczbę zamówień. CI uruchamia go w trakcie aktualizacji wszystkich trzech usług i w trakcie [znikania po jednym podzie każdej usługi](scripts/k8s-kill-pods.sh): pody zamówień i magazynu są usuwane normalnie, a kontener płatności jest zabijany sygnałem SIGKILL na swoim węźle, jak przy awarii. Zabity konsument trzyma swoje partycje, dopóki nie wygaśnie jego sesja (tutaj 10 s), więc w tym przebiegu skrypt przyjmuje też zamówienia anulowane po przekroczeniu czasu sagi, jeśli ich płatność została zwrócona albo pominięta, a towar wrócił na stan. W dotychczasowych przebiegach i tak wszystkie zamówienia zostały potwierdzone.
+
+### Kto może rozmawiać z kim
+
+**Jak zwykle bywa:** każdy pod w klastrze może otworzyć połączenie z każdą bazą.
+
+**Jak jest tutaj:** polityki NetworkPolicy ([usługi](deploy/helm/order-platform/templates/services.yaml), [bazy](deploy/helm/data/templates/postgres.yaml)) pozwalają bramie łączyć się z usługami, każdej usłudze tylko z własną bazą i z Kafką, a każdej bazie przyjmować połączenia tylko od swojej usługi, swoich replik i operatora. Strimzi zamienia `networkPolicyPeers` na listenerze Kafki we własną politykę. Usługi w ogóle nie wywołują się nawzajem, więc ruch między nimi jest zablokowany.
+
+**Co to daje:** nawet luka albo wyciek hasła w usłudze zamówień nie dają dostępu do danych płatności. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) sprawdza w CI obie strony: z poda zamówień (jego reguły ruchu wychodzącego) i z gołego poda platformy bez reguł ruchu wychodzącego, którego bazy i usługi i tak nie wpuszczają.
+
+### Ruch z zewnątrz: Gateway API
+
+Usługi stoją za [Envoy Gateway](https://gateway.envoyproxy.io/) skonfigurowanym przez Gateway API Kubernetesa ([`gateway.yaml`](deploy/helm/order-platform/templates/gateway.yaml)): jeden `Gateway` i po jednym `HTTPRoute` na usługę, z podziałem według ścieżki. Gateway API zastępuje Ingress, a reguły ruchu należą do zespołów, które są właścicielami usług. kind nie ma load balancera, więc proxy jest wystawione na porcie węzła zmapowanym na `localhost:8088`.
+
+### Klaster jako kod
+
+[Konfiguracja Terraform](deploy/terraform/kind/main.tf) tworzy klaster kind i wszystkie wydania Helm, z przypiętymi wersjami providerów, chartów i obrazu węzła. Helm czeka na Deploymenty i Joby, ale nie na zasoby niestandardowe (custom resources) tworzone przez operatory, więc Terraform jawnie czeka, aż Kafka, topiki i bazy zgłoszą gotowość, i dopiero wtedy instaluje usługi. Obrazy dostają tag z hasha swoich warstw i konfiguracji ([`k8s-up.sh`](scripts/k8s-up.sh)), więc zmieniony obraz zawsze trafia do klastra, a przebudowany bez zmian nie.
+
 ## Jak sprawdzam zmianę
 
-| Pytanie                                                              | Skąd odpowiedź                                                                                             |
-| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Czy saga podejmuje dobrą decyzję dla każdego stanu i wejścia?        | [Testy jednostkowe `decide`](apps/orders/src/saga.spec.ts)                                                 |
-| Czy dwóch kupujących może wziąć tę samą ostatnią sztukę?             | [200 równoległych rezerwacji na prawdziwym PostgreSQL](test/inventory-concurrency.int-spec.ts)             |
-| Czy dwie instancje relay publikują w złej kolejności?                | [Dwa relaye czytające jedną bazę](test/outbox-and-dead-letters.int-spec.ts)                                |
-| Czy po awarii zdarzenie ginie albo jego efekt powtarza się dwa razy? | [Relay zabity między publikacją a commitem, potem inbox](test/outbox-and-dead-letters.int-spec.ts)         |
-| Czy zatruta wiadomość zatrzymuje konsumenta?                         | [Test dead-letter z zawodzącym handlerem i niepoprawnym JSON-em](test/outbox-and-dead-letters.int-spec.ts) |
-| Czy trzy usługi zgadzają się co do każdego wyniku?                   | [Test sagi: trzy aplikacje NestJS, PostgreSQL i Kafka w Testcontainers](test/saga.int-spec.ts)             |
-| Czy spakowany system działa?                                         | CI uruchamia stos z Docker Compose i puszcza na nim [demo](scripts/demo.ts)                                |
+| Pytanie                                                              | Skąd odpowiedź                                                                                                                                            |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Czy saga podejmuje dobrą decyzję dla każdego stanu i wejścia?        | [Testy jednostkowe `decide`](apps/orders/src/saga.spec.ts)                                                                                                |
+| Czy dwóch kupujących może wziąć tę samą ostatnią sztukę?             | [200 równoległych rezerwacji na prawdziwym PostgreSQL](test/inventory-concurrency.int-spec.ts)                                                            |
+| Czy dwie instancje relay publikują w złej kolejności?                | [Dwa relaye czytające jedną bazę](test/outbox-and-dead-letters.int-spec.ts)                                                                               |
+| Czy po awarii zdarzenie ginie albo jego efekt powtarza się dwa razy? | [Relay zabity między publikacją a commitem, potem inbox](test/outbox-and-dead-letters.int-spec.ts)                                                        |
+| Czy zatruta wiadomość zatrzymuje konsumenta?                         | [Test dead-letter z zawodzącym handlerem i niepoprawnym JSON-em](test/outbox-and-dead-letters.int-spec.ts)                                                |
+| Czy trzy usługi zgadzają się co do każdego wyniku?                   | [Test sagi: trzy aplikacje NestJS, PostgreSQL i Kafka w Testcontainers](test/saga.int-spec.ts)                                                            |
+| Czy spakowany system działa?                                         | CI uruchamia stos z Docker Compose i puszcza na nim [demo](scripts/demo.ts)                                                                               |
+| Czy system przetrwa aktualizację i usuwanie podów?                   | [Zamówienia składane w trakcie aktualizacji i usuwania podów, a potem sprawdzane](scripts/under-load.ts), w [pipeline klastra](.github/workflows/k8s.yml) |
+| Czy jedna usługa może sięgnąć do bazy innej usługi?                  | [Próby połączeń z poda zamówień i z gołego poda](scripts/k8s-isolation.sh), w tym samym pipeline                                                          |
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) sprawdza formatowanie i typy, uruchamia linter, testy jednostkowe i integracyjne oraz demo na kontenerach. Obrazy skanuje Trivy, a z gałęzi `main` CI wysyła je do GitHub Container Registry. CodeQL skanuje kod.
+CI ([`ci.yml`](.github/workflows/ci.yml)) sprawdza formatowanie i typy, uruchamia linter, testy jednostkowe i integracyjne oraz demo na kontenerach. Obrazy skanuje Trivy, a z gałęzi `main` CI wysyła je do GitHub Container Registry. CodeQL skanuje kod. Drugi pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) stawia klaster kind przez Terraform i uruchamia demo, sprawdzenie izolacji, aktualizację i usuwanie podów pod obciążeniem.
 
 ```bash
 npm run build      # klienci Prisma i TypeScript
@@ -158,14 +229,17 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 ## Ograniczenia
 
-- Lokalnie jest jeden broker Kafki i jeden serwer PostgreSQL. Replikacja, przenoszenie partycji i przełączanie awaryjne nie są jeszcze sprawdzane.
+- Wszędzie działa jeden broker Kafki. W Compose trzy bazy dzieli jeden serwer PostgreSQL, a na kind każda baza ma jedną instancję. Charty pozwalają ustawić więcej (`kafka.replicas`, `postgres.instances`), ale przełączanie awaryjne brokera i bazy nie jest jeszcze sprawdzane.
+- Autoskaler skaluje według CPU. Dla konsumentów lepszym sygnałem jest lag, a to wymaga metryk z kolejnego etapu.
+- Konsumenci korzystają z klasycznego protokołu grup Kafki: każdy dodany albo usunięty pod na kilka sekund wstrzymuje partycje grupy na czas rebalansu. Dlatego na Kubernetesie zamówienie czeka do 10 s, a nie 5 s jak w demo na Compose, przy których część zamówień w trakcie aktualizacji klastra została anulowana. Nowszy protokół konsumenta (KIP-848) rebalansuje bez zatrzymywania grupy, ale nie jest jeszcze wypróbowany.
+- Ruch wewnątrz klastra nie jest szyfrowany (listener Kafki bez TLS, bez service mesh).
 - Operator płatności jest atrapą wywoływaną wewnątrz konsumenta płatności i transakcji bazy. Prawdziwego wywoływałbym poza transakcją i zapisywał wynik w drugim kroku. Atrapa pamięta klucze idempotencji w pamięci, więc obciążenie przerwane przed commitem mogłoby się powtórzyć po restarcie usługi płatności. Prawdziwy operator trzyma te klucze u siebie.
 - Wyprzedaż w demo pokazuje poprawność, nie przepustowość. Testy obciążeniowe z zapisanymi wynikami przyjdą w kolejnym etapie.
 - Nie ma jeszcze uwierzytelniania. Endpoint ustawiający stan magazynu to narzędzie operatora na potrzeby demo.
 
 ## Dalej
 
-Kubernetes na kind z Helmem i Terraformem, potem śledzenie i metryki z OpenTelemetry, Prometheusem i Grafaną razem z testami obciążeniowymi wyprzedaży w k6, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
+Śledzenie i metryki z OpenTelemetry, Prometheusem i Grafaną razem z testami obciążeniowymi wyprzedaży w k6, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
 
 ## Licencja
 

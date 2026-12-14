@@ -4,7 +4,7 @@
 
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
-I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every claim below is backed by a test or a script you can run.
+I built this as a portfolio project. It is the order side of my [AI shopping assistant demo](https://github.com/MichalSalek/ecommerce-agent-ai), which has a catalogue and a cart but no checkout, and it uses the same product data. Nothing here runs in production; every claim below is backed by a test or a script you can run, locally with Docker Compose or on a local Kubernetes cluster.
 
 | If you want to see...                | Start here                                                                                                                                                           |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -12,6 +12,7 @@ I built this as a portfolio project. It is the order side of my [AI shopping ass
 | How overselling is prevented         | [The reservation](apps/inventory/src/reservations.ts) and [200 orders racing for 10 units](test/inventory-concurrency.int-spec.ts)                                   |
 | How events leave and enter a service | [Outbox relay](packages/outbox/src/relay.ts), [inbox](packages/messaging/src/inbox.ts), [consumer with retries and dead letters](packages/messaging/src/consumer.ts) |
 | The whole system working             | [End-to-end saga test](test/saga.int-spec.ts) and [the demo script](scripts/demo.ts)                                                                                 |
+| The same system on Kubernetes        | [Helm charts](deploy/helm), [Terraform for kind](deploy/terraform/kind) and [the cluster pipeline](.github/workflows/k8s.yml)                                        |
 
 ## How an order flows
 
@@ -87,6 +88,36 @@ A customer id starting with `declined` gets a declined card, and one starting wi
 
 `GET /health` reports ready only when the database answers and the service's Kafka consumer has been given its partitions since start; `GET /health/live` only says the process is up ([`HealthController`](apps/orders/src/health.controller.ts), [tests](apps/orders/src/health.controller.spec.ts)). Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out. Readiness does not follow a later broker outage: the client reconnects by itself, and taking the HTTP API out of rotation on every rebalance would do more harm.
 
+## Run it on Kubernetes
+
+Requirements: Docker, Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl and Terraform 1.14 or newer.
+
+```bash
+npm run k8s:up      # builds the images, then terraform apply: cluster, operators, data, services
+npm run k8s:demo    # the same demo, through the gateway on http://localhost:8088
+npm run k8s:down    # terraform destroy
+```
+
+One `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) creates a kind cluster with a control plane and two workers, installs the operators with Helm, then two charts of this repository: [`data`](deploy/helm/data) (Kafka and the databases) and [`order-platform`](deploy/helm/order-platform) (migrations, services, gateway). It takes about four minutes on my machine. CI runs the same code on every change ([`k8s.yml`](.github/workflows/k8s.yml)).
+
+```mermaid
+flowchart LR
+    client([client]) -->|localhost:8088| gw[Envoy Gateway<br/>HTTPRoutes by path]
+    subgraph shop namespace
+      gw --> o[orders x2..5]
+      gw --> i[inventory x2..5]
+      gw --> p[payments x2..5]
+      o --> odb[(orders-db)]
+      i --> idb[(inventory-db)]
+      p --> pdb[(payments-db)]
+      o & i & p <--> k{{Kafka<br/>KafkaTopics}}
+    end
+    strimzi[Strimzi operator] -.manages.-> k
+    cnpg[CloudNativePG operator] -.manages.-> odb & idb & pdb
+```
+
+`export KUBECONFIG=deploy/terraform/kind/kubeconfig` gives kubectl access, for example `kubectl -n shop get pods,hpa,pdb` or `kubectl -n shop logs -l app.kubernetes.io/name=orders -f`.
+
 ## Design decisions
 
 ### Writing to the database and publishing an event
@@ -151,19 +182,59 @@ Events are versioned (`OrderPlaced@1`) and validated with Zod on both ends ([`ev
 
 The services use [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript), wrapped in a small module of their own ([`packages/messaging`](packages/messaging/src)). The Kafka transport built into NestJS depends on `kafkajs`, whose last release came out in February 2023. The producer is idempotent, so a retry inside the client cannot duplicate or reorder messages within a partition.
 
+### Kafka and databases on Kubernetes: operators, not hand-made StatefulSets
+
+**What usually happens:** Kafka and PostgreSQL are installed from generic charts, topics are created by whichever application starts first, and failover, upgrades and credentials are left to scripts.
+
+**What happens here:** [Strimzi](https://strimzi.io/) runs Kafka in KRaft mode and [CloudNativePG](https://cloudnative-pg.io/) runs one PostgreSQL cluster per service. Both are declared as resources in the [`data` chart](deploy/helm/data/templates): `Kafka`, `KafkaNodePool`, a `KafkaTopic` for every topic and dead-letter topic, and a `Cluster` for each database. The services no longer create topics (`KAFKA_CREATE_TOPICS=false`), and each one reads its connection string from the Secret the operator writes.
+
+**What it gives:** partitions, retention and replication live in Git next to the code. On a new installation, `kafka.replicas: 3` gives every topic three replicas and `min.insync.replicas` 2 (changing it on a running cluster also needs a partition reassignment, which this setup does not include). By default, locally and in CI, one broker runs so that the stack fits a GitHub runner.
+
+### Migrations before the new code
+
+**What usually happens:** the application migrates its database on start. With two replicas starting at once both try, and a failed migration shows up as a crash loop.
+
+**What happens here:** a [Job](deploy/helm/order-platform/templates/migrations.yaml) runs `prisma migrate deploy` as a Helm `pre-install` and `pre-upgrade` hook, so the new pods start only after the schema is in place, and a failed migration stops the release before any pod changes. Migrations stay additive (expand, then contract in a later release), because the old pods keep serving during the rolling update.
+
+### Shutting down without losing work
+
+**What usually happens:** Kubernetes sends SIGTERM while the load balancer still routes to the pod, the process exits in the middle of a message, and every deploy costs a few failed requests.
+
+**What happens here:** each pod first waits five seconds in a `preStop` hook, so the gateway stops routing to it; then SIGTERM stops the Kafka consumer after its current message, commits the offsets and flushes the outbox ([`EventRuntime.stop`](packages/outbox/src/runtime.ts)). Rolling updates add a pod before removing one (`maxUnavailable: 0`), the Deployment leaves its replica count to the autoscaler so that an upgrade does not shrink a service the autoscaler has scaled out, a new pod is ready only once its consumer has partitions, and a PodDisruptionBudget keeps one pod of each service during node drains. Pods run as non-root with a read-only root filesystem.
+
+**What it gives:** [`under-load.ts`](scripts/under-load.ts) places orders through the gateway while a command runs and fails unless every request got 201, every order ended CONFIRMED with one succeeded payment, and the stock went down by exactly the number of orders. CI runs it during a rolling upgrade of all three services and while [one pod of each service goes away](scripts/k8s-kill-pods.sh): orders and inventory are deleted the normal way, and the payments container is killed with SIGKILL on its node, as in a crash. A crashed consumer keeps its partitions until its session times out (10 s here), so for that run the script also accepts orders cancelled by the saga timeout, as long as their payment was refunded or skipped and their stock returned. In the runs so far every order was confirmed anyway.
+
+### Who can talk to whom
+
+**What usually happens:** every pod in the cluster can open a connection to every database.
+
+**What happens here:** NetworkPolicies ([services](deploy/helm/order-platform/templates/services.yaml), [databases](deploy/helm/data/templates/postgres.yaml)) let the gateway reach the services, each service reach only its own database and Kafka, and each database accept only its own service, its replicas and the operator. Strimzi turns `networkPolicyPeers` on the Kafka listener into a policy of its own. The services do not call each other at all, so no service-to-service traffic is allowed.
+
+**What it gives:** a bug or a leaked credential in orders cannot read payments. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) checks both sides in CI: from an orders pod (its egress rules) and from a bare pod of the platform with no egress rules, which the databases and the services still turn away.
+
+### Traffic in: Gateway API
+
+The services sit behind [Envoy Gateway](https://gateway.envoyproxy.io/) configured with the Kubernetes Gateway API ([`gateway.yaml`](deploy/helm/order-platform/templates/gateway.yaml)): one `Gateway` and an `HTTPRoute` per service, routed by path. Gateway API is the successor to Ingress, with routing rules owned by the teams that own the services. kind has no load balancer, so the proxy is exposed on a node port mapped to `localhost:8088`.
+
+### The cluster as code
+
+The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cluster and every Helm release, with pinned versions of the providers, charts and node image. Helm waits for Deployments and Jobs but not for custom resources, so Terraform waits explicitly until Kafka, the topics and the databases report Ready before it installs the services. Images are tagged with a hash of their layers and config ([`k8s-up.sh`](scripts/k8s-up.sh)), so a changed image always rolls out and an unchanged rebuild does not.
+
 ## How I verify a change
 
-| Question                                                | Where the answer comes from                                                                          |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                               |
-| Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)      |
-| Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                          |
-| Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)  |
-| Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts) |
-| Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)        |
-| Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                   |
+| Question                                                | Where the answer comes from                                                                                            |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                                                 |
+| Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)                        |
+| Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                                            |
+| Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)                    |
+| Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts)                   |
+| Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)                          |
+| Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                     |
+| Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml) |
+| Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                             |
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers, an image scan with Trivy, and pushes the images to GitHub Container Registry from `main`. CodeQL scans the code.
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers, an image scan with Trivy, and pushes the images to GitHub Container Registry from `main`. CodeQL scans the code. A second pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) builds the kind cluster with Terraform and runs the demo, the isolation check, a rolling upgrade and killed pods under load.
 
 ```bash
 npm run build      # Prisma clients and TypeScript
@@ -179,14 +250,17 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 ## Limits
 
-- One Kafka broker and one PostgreSQL server locally; replication, partition reassignment and failover are not exercised yet.
+- One Kafka broker everywhere; one PostgreSQL server for the three databases in Compose and one instance per database on kind. The charts accept more (`kafka.replicas`, `postgres.instances`), but broker failover and database switchover are not exercised yet.
+- The autoscaler scales on CPU. For the consumers, lag is the better signal; that needs the metrics of the next stage.
+- The consumers use Kafka's classic group protocol: every pod added or removed pauses the group's partitions for a few seconds while it rebalances. That is why orders time out after 10 s on Kubernetes rather than the 5 s of the Compose demo, which cancelled some orders during an upgrade on the cluster. The newer consumer protocol (KIP-848) rebalances without stopping the group; it is not tried yet.
+- Traffic inside the cluster is not encrypted (plain Kafka listener, no service mesh).
 - The payment provider is a fake, called inside the payments consumer and the database transaction. A real one would be called outside the transaction, with the result recorded in a second step. The fake remembers its idempotency keys in memory, so a charge interrupted before its commit could be repeated after a restart of payments; a real provider keeps those keys on its side.
 - The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
 - No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
 
 ## Next
 
-Kubernetes on kind with Helm and Terraform, then tracing and metrics with OpenTelemetry, Prometheus and Grafana together with k6 load tests of the flash sale, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+Tracing and metrics with OpenTelemetry, Prometheus and Grafana together with k6 load tests of the flash sale, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
 
 ## License
 
