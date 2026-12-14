@@ -113,7 +113,7 @@ NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmj
 
 **What happens here:** a reservation is one conditional statement per line, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL locks the row and re-checks the condition against the committed value, so the decrement either happens on a sufficient stock or not at all. All lines of an order are reserved in one transaction, locked in SKU order so that two orders sharing products cannot deadlock; the test sends 100 two-line orders that list the same products in opposite order. A `CHECK (available >= 0)` constraint is the last line of defence.
 
-**What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the next stage measures that and puts a Redis gate in front of it.
+**What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the load-testing stage measures that and puts a Redis gate in front of it.
 
 ### Deciding the order's fate
 
