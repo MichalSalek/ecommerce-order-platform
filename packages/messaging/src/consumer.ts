@@ -36,7 +36,15 @@ export class EventConsumer {
   ) {
     this.logger = new Logger(`EventConsumer:${options.groupId}`)
     this.consumer = kafka.consumer({
-      kafkaJS: { groupId: options.groupId, fromBeginning: true, autoCommit: true },
+      kafkaJS: {
+        groupId: options.groupId,
+        fromBeginning: true,
+        autoCommit: true,
+        // A crashed member keeps its partitions until the session times out. The default 45 s
+        // stalls those partitions far past the order timeout; 10 s shortens the gap.
+        sessionTimeout: 10_000,
+        heartbeatInterval: 3_000,
+      },
       // run() returns before the group has assigned partitions; readiness waits for the first
       // assignment, otherwise a fresh instance takes traffic it cannot answer for seconds.
       rebalance_cb: (error: { code: number }) => {

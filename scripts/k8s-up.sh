@@ -6,12 +6,12 @@ cd "$(dirname "$0")/.."
 
 docker compose build orders inventory payments
 
-# Tag each image with a hash of its layers, so a changed image gets a new reference and rolls out
-# while an unchanged rebuild keeps the old one (the image id changes on every build because of
-# build metadata, the layers do not).
+# Tag each image with a hash of its layers and config (command, env, user), so a changed image
+# gets a new reference and rolls out while an unchanged rebuild does not (the image id changes on
+# every build because of build metadata, the layers and config do not).
 images="{"
 for app in orders inventory payments; do
-  hash=$(docker image inspect --format '{{json .RootFS.Layers}}' "order-platform/$app:local" | sha256sum | cut -c1-12)
+  hash=$(docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' "order-platform/$app:local" | sha256sum | cut -c1-12)
   docker tag "order-platform/$app:local" "order-platform/$app:$hash"
   images+="\"$app\"=\"order-platform/$app:$hash\","
 done

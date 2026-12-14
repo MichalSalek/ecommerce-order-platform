@@ -99,7 +99,8 @@ report('stock after the declined card', String(await stockSettlesAt('carafe', 20
 const missing = await place('cust-ben', 'yoga-mat', 1)
 report('product out of stock', outcome(await settled(missing.order.id)), 'REJECTED (out_of_stock)')
 
-// The compose stack times orders out after 5 s and a "slow" customer's bank answers after 10 s.
+// Orders time out after 5 s in Compose and 10 s on Kubernetes; a "slow" customer's bank answers
+// after 10 s and 13 s.
 const slow = await place('slow-bank', 'carafe', 1)
 report('payment slower than the timeout', outcome(await settled(slow.order.id)), 'CANCELLED (payment_timeout)')
 report('stock after the timeout', String(await stockSettlesAt('carafe', 20)), '20')

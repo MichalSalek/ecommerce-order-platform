@@ -6,7 +6,8 @@ images:
   payments: order-platform/payments:local
 imagePullPolicy: IfNotPresent
 
-kafkaBootstrap: kafka-kafka-bootstrap:9092
+# Name of the Strimzi Kafka cluster from the data chart (kafka.name there).
+kafkaCluster: kafka
 
 # Changing this value restarts every pod with a rolling update; CI uses it to exercise an upgrade.
 rollout: '1'
@@ -17,8 +18,11 @@ gateway:
   nodePort: 30080
 
 defaults:
+  # Used only with autoscaling off. With it on, the Deployment leaves replicas to the HPA: a fixed
+  # value would be written back on every upgrade and drop the pods the HPA has added.
   replicas: 2
   autoscaling:
+    enabled: true
     minReplicas: 2
     maxReplicas: 5
     cpuUtilization: 70
@@ -30,9 +34,11 @@ services:
   orders:
     port: 3001
     paths: [/orders, /products]
-    # Short on purpose, like the Compose stack, so the demo can show the timeout path.
     env:
-      ORDER_TIMEOUT_MS: '5000'
+      # Short so that the demo shows the timeout path, but not 5 s as in Compose: every pod added
+      # or removed in a rolling update rebalances the consumer groups, which pauses their
+      # partitions for a few seconds, and 5 s cancelled some orders during an upgrade.
+      ORDER_TIMEOUT_MS: '10000'
   inventory:
     port: 3002
     paths: [/stock]
@@ -42,4 +48,6 @@ services:
     paths: [/payments]
     env:
       PAYMENT_LATENCY_MS: '50'
-      PAYMENT_SLOW_MS: '10000'
+      # Above the order timeout, below the 15 s limit of the payment transaction the fake
+      # provider runs in.
+      PAYMENT_SLOW_MS: '13000'

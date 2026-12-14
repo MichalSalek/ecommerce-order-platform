@@ -12,7 +12,7 @@ helm.sh/chart: {{ .root.Chart.Name }}-{{ .root.Chart.Version }}
       name: {{ .name }}-db-app
       key: uri
 - name: KAFKA_BROKERS
-  value: {{ .root.Values.kafkaBootstrap | quote }}
+  value: {{ printf "%s-kafka-bootstrap:9092" .root.Values.kafkaCluster | quote }}
 - name: KAFKA_CREATE_TOPICS
   value: "false"
 - name: PORT

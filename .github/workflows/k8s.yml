@@ -51,10 +51,12 @@ jobs:
         run: scripts/k8s-up.sh
       - name: Demo through the gateway
         run: npm run k8s:demo
+      - name: Network isolation between services
+        run: scripts/k8s-isolation.sh
       - name: Rolling upgrade under load (migrations run again as a pre-upgrade hook)
         run: node scripts/under-load.ts scripts/k8s-up.sh -var rollout=2
       - name: Killed pods under load
-        run: node scripts/under-load.ts scripts/k8s-kill-pods.sh
+        run: node scripts/under-load.ts --allow-timeouts scripts/k8s-kill-pods.sh
       - name: Demo after the upgrade
         run: npm run k8s:demo
       - name: Cluster state

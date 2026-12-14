@@ -8,7 +8,9 @@ metadata:
   name: {{ $name }}
   labels: {{- include "op.labels" $ctx | nindent 4 }}
 spec:
+  {{- if not $d.autoscaling.enabled }}
   replicas: {{ $d.replicas }}
+  {{- end }}
   revisionHistoryLimit: 3
   selector:
     matchLabels:
@@ -87,6 +89,7 @@ spec:
     - name: http
       port: {{ $svc.port }}
       targetPort: http
+{{- if $d.autoscaling.enabled }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -107,6 +110,7 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ $d.autoscaling.cpuUtilization }}
+{{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -152,7 +156,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              strimzi.io/cluster: kafka
+              strimzi.io/cluster: {{ $.Values.kafkaCluster }}
               strimzi.io/kind: Kafka
       ports:
         - port: 9092

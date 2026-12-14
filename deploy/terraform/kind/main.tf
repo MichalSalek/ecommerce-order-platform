@@ -109,7 +109,7 @@ resource "terraform_data" "data_ready" {
     environment = { KUBECONFIG = local.kubeconfig }
     command     = <<-EOT
       set -e
-      kubectl -n ${local.namespace} wait kafka/kafka --for=condition=Ready --timeout=15m
+      kubectl -n ${local.namespace} wait kafka --all --for=condition=Ready --timeout=15m
       kubectl -n ${local.namespace} wait kafkatopic --all --for=condition=Ready --timeout=5m
       kubectl -n ${local.namespace} wait clusters.postgresql.cnpg.io --all --for=condition=Ready --timeout=10m
     EOT
