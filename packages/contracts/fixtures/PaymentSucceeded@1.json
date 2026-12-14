@@ -1,0 +1,13 @@
+{
+  "id": "076b9b8e-810b-439f-816e-a19b37b812e0",
+  "type": "PaymentSucceeded",
+  "version": 1,
+  "key": "6f1c1c51-1f0d-4a7a-9d6f-0d7f1c2b3a4e",
+  "source": "payments",
+  "occurredAt": "2026-12-14T12:00:00.000Z",
+  "payload": {
+    "orderId": "6f1c1c51-1f0d-4a7a-9d6f-0d7f1c2b3a4e",
+    "paymentId": "b7e2f0a4-3c5d-4e6f-8a9b-0c1d2e3f4a5b",
+    "amountCents": 3800
+  }
+}

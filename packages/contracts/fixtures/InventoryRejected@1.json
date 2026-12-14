@@ -1,0 +1,13 @@
+{
+  "id": "81b38e6d-1434-42f8-85c7-58311708d170",
+  "type": "InventoryRejected",
+  "version": 1,
+  "key": "6f1c1c51-1f0d-4a7a-9d6f-0d7f1c2b3a4e",
+  "source": "inventory",
+  "occurredAt": "2026-12-14T12:00:00.000Z",
+  "payload": {
+    "orderId": "6f1c1c51-1f0d-4a7a-9d6f-0d7f1c2b3a4e",
+    "sku": "carafe",
+    "reason": "out_of_stock"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "name": "ecommerce-order-platform",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/contracts",
+    "packages/messaging",
+    "packages/outbox",
+    "apps/orders",
+    "apps/inventory",
+    "apps/payments"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p tsconfig.json",
+    "lint": "oxlint packages apps scripts test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run --project unit",
+    "test:int": "vitest run --project integration",
+    "demo": "node scripts/demo.ts"
+  },
+  "devDependencies": {
+    "@testcontainers/kafka": "^12.2.2",
+    "@testcontainers/postgresql": "^12.2.2",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "oxlint": "^1.58.0",
+    "pg": "^8.23.1",
+    "prettier": "^3.4.2",
+    "testcontainers": "^12.2.2",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.0",
+    "vitest": "^4.1.2"
+  },
+  "allowScripts": {
+    "@confluentinc/kafka-javascript@1.11.1": true,
+    "@prisma/engines@7.10.1": true
+  }
+}
