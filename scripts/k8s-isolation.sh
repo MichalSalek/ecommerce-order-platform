@@ -34,6 +34,8 @@ expect isolation-probe orders-db-rw 5432 blocked
 expect isolation-probe payments-db-rw 5432 blocked
 expect isolation-probe payments 3003 blocked
 # Runs a Kafka producer in a pod: as the pod's own Kafka user when it has one, else without a login.
+# want is a regular expression: a client without a login either gets its connection closed
+# (ERR__TRANSPORT) or no answer before the timeout, depending on when the broker cuts it off.
 kafka_write() {
   local from=$1 topic=$2 want=$3 got
   got=$(kubectl -n shop exec "$from" -- node -e "
@@ -48,11 +50,10 @@ kafka_write() {
       .then(() => producer.send({ topic: '$topic', messages: [{ value: 'isolation probe' }] }))
       .then(() => console.log('written'), (e) => console.log(e.type || e.code || e.message))
       .finally(() => process.exit(0))")
-  printf '%-22s %-28s %-8s (expected %s)
-' "${from#pod/}" "write $topic" "$got" "$want"
-  [ "$got" = "$want" ] || failed=1
+  printf '%-22s %-28s %-8s (expected %s)\n' "${from#pod/}" "write $topic" "$got" "$want"
+  [[ $got =~ ^($want)$ ]] || failed=1
 }
 inventory=pod/$(kubectl -n shop get pod -l app.kubernetes.io/name=inventory,app.kubernetes.io/component=api -o jsonpath='{.items[0].metadata.name}')
 kafka_write "$inventory" payments.events.v1 ERR_TOPIC_AUTHORIZATION_FAILED
-kafka_write isolation-probe payments.events.v1 no-answer
+kafka_write isolation-probe payments.events.v1 'no-answer|ERR__TRANSPORT'
 exit $failed
