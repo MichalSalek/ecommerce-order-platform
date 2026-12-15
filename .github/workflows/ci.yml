@@ -53,9 +53,11 @@ jobs:
   images:
     needs: [check, demo]
     runs-on: ubuntu-latest
-    # Pushes of one ref run one at a time, newest last, so the main tag ends on the newest build.
+    # Pushes of one image and ref run one at a time, newest last, so the main tag ends on the
+    # newest build. The group names the image: legs of one run sharing a group would cancel
+    # each other, since a group keeps only one pending job.
     concurrency:
-      group: images-${{ github.ref }}
+      group: images-${{ github.ref }}-${{ matrix.image }}
       cancel-in-progress: false
     permissions:
       contents: read
