@@ -19,3 +19,14 @@ images="${images%,}}"
 
 terraform -chdir=deploy/terraform/kind init -input=false >/dev/null
 terraform -chdir=deploy/terraform/kind apply -input=false -auto-approve -var "images=$images" "$@"
+
+# Ready pods are not yet a working gateway: Envoy learns the routes and endpoints a few seconds
+# later and closes connections until then. Wait until every service answers through it.
+for path in /products /stock/mugs /payments/00000000-0000-4000-8000-000000000000; do
+  for attempt in $(seq 1 60); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8088$path" || true)
+    [[ $code =~ ^[24] ]] && break
+    [[ $attempt == 60 ]] && { echo "gateway does not answer $path (last status $code)" >&2; exit 1; }
+    sleep 2
+  done
+done
