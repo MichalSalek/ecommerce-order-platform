@@ -52,5 +52,6 @@ model InboxMessage {
   processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
 
   @@id([consumer, messageId])
+  @@index([processedAt])
   @@map("inbox_message")
 }

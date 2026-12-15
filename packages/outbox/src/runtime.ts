@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common'
 import { ALL_TOPICS, dlqTopic } from '@eop/contracts'
 import { createKafka, EventConsumer, type EventHandler, ensureTopics, KafkaEventPublisher } from '@eop/messaging'
+import { prune } from './prune.js'
 import { OutboxRelay, type RunInTransaction } from './relay.js'
 
 export interface RuntimeOptions {
@@ -16,9 +17,10 @@ export interface RuntimeOptions {
 }
 
 const FLUSH_MS = 5_000
+const PRUNE_EVERY_MS = 60_000
 
 // Everything that moves events in and out of one service: the outbox relay, the consumer, the
-// periodic jobs and the workers. Stopping happens in reverse: no new messages first, then the jobs
+// periodic jobs (including pruning of the outbox and the inbox) and the workers. Stopping happens in reverse: no new messages first, then the jobs
 // and the workers, then the relay flushes what was already committed. The services call stop() from onApplicationShutdown, which
 // Nest runs after the HTTP server has closed, so no request can add to the outbox after the flush.
 export class EventRuntime {
@@ -50,7 +52,11 @@ export class EventRuntime {
     await this.publisher.connect()
     this.relay.start()
     await this.consumer.start()
-    for (const job of this.options.jobs ?? []) {
+    const jobs = [
+      ...(this.options.jobs ?? []),
+      { name: 'pruning the outbox and the inbox', everyMs: PRUNE_EVERY_MS, run: () => prune(this.options.transaction) },
+    ]
+    for (const job of jobs) {
       this.timers.push(setInterval(() => this.runJob(job.name, job.run), job.everyMs))
     }
     for (const worker of this.options.workers ?? []) worker.start()

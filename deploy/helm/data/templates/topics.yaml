@@ -11,7 +11,10 @@ spec:
   topicName: {{ $name }}
   partitions: {{ $.Values.kafka.partitions }}
   replicas: {{ include "data.rf" $ }}
+  # The same values as TOPIC_RETENTION_MS and TOPIC_SEGMENT_MS in packages/contracts/src/topics.ts:
+  # the services prune their inboxes on that assumption.
   config:
     retention.ms: 604800000
+    segment.ms: 86400000
 {{- end }}
 {{- end }}

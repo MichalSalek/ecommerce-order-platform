@@ -1,5 +1,5 @@
 import { KafkaJS } from '@confluentinc/kafka-javascript'
-import { PARTITIONS } from '@eop/contracts'
+import { PARTITIONS, TOPIC_RETENTION_MS, TOPIC_SEGMENT_MS } from '@eop/contracts'
 
 export type Kafka = KafkaJS.Kafka
 
@@ -16,7 +16,16 @@ export async function ensureTopics(kafka: Kafka, topics: readonly string[], part
     const existing = new Set(await admin.listTopics())
     const missing = topics.filter((t) => !existing.has(t))
     if (missing.length > 0) {
-      await admin.createTopics({ topics: missing.map((topic) => ({ topic, numPartitions: partitions })) })
+      await admin.createTopics({
+        topics: missing.map((topic) => ({
+          topic,
+          numPartitions: partitions,
+          configEntries: [
+            { name: 'retention.ms', value: String(TOPIC_RETENTION_MS) },
+            { name: 'segment.ms', value: String(TOPIC_SEGMENT_MS) },
+          ],
+        })),
+      })
     }
   } finally {
     await admin.disconnect()

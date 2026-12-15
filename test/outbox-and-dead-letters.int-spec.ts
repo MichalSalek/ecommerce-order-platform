@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { type AnyEnvelope, createEvent, dlqTopic, type Envelope } from '@eop/contracts'
 import { claimInbox, createKafka, EventConsumer, ensureTopics, type Kafka, KafkaEventPublisher } from '@eop/messaging'
-import { appendToOutbox, OutboxRelay } from '@eop/outbox'
+import { appendToOutbox, OutboxRelay, prune } from '@eop/outbox'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createDb, type Db, inTransaction } from '../apps/orders/src/db.js'
 import { eventually, startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
@@ -201,5 +201,25 @@ describe('outbox relay and dead letters', () => {
     const offsets = await admin.fetchTopicOffsets(dlqTopic('outage.test'))
     await admin.disconnect()
     expect(offsets.every((p) => p.high === '0')).toBe(true)
+  })
+  it('prunes published events after an hour and inbox rows once Kafka can no longer redeliver them', async () => {
+    const [old, recent, unpublished] = [1, 2, 3].map(() =>
+      createEvent('OrderConfirmed@1', 'orders', { orderId: randomUUID() }),
+    ) as [Envelope, Envelope, Envelope]
+    await inTransaction(db)((tx) => appendToOutbox(tx, 'prune.test', [old, recent, unpublished]))
+    await db.$executeRaw`UPDATE outbox_event SET published_at = now() - interval '2 hours' WHERE id = ${old.id}::uuid`
+    await db.$executeRaw`UPDATE outbox_event SET published_at = now() - interval '10 minutes' WHERE id = ${recent.id}::uuid`
+    await db.$executeRaw`UPDATE outbox_event SET created_at = now() - interval '2 hours' WHERE id = ${unpublished.id}::uuid`
+    const [forgotten, redeliverable] = [randomUUID(), randomUUID()]
+    await db.$executeRaw`
+      INSERT INTO inbox_message (consumer, message_id, processed_at)
+      VALUES ('prune-test', ${forgotten}::uuid, now() - interval '10 days'),
+             ('prune-test', ${redeliverable}::uuid, now() - interval '8 days')`
+
+    expect(await prune(inTransaction(db))).toEqual({ outbox: 1, inbox: 1 })
+    const kept = await db.outboxEvent.findMany({ where: { topic: 'prune.test' } })
+    expect(kept.map((row) => row.id).sort()).toEqual([recent.id, unpublished.id].sort())
+    const inbox = await db.inboxMessage.findMany({ where: { consumer: 'prune-test' } })
+    expect(inbox.map((row) => row.messageId)).toEqual([redeliverable])
   })
 })
