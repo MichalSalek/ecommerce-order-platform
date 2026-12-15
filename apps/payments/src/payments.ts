@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common'
 import { type AnyEnvelope, createEvent, TOPICS } from '@eop/contracts'
 import { claimInbox, type SqlClient } from '@eop/messaging'
 import { appendToOutbox } from '@eop/outbox'
+import { contextOf, currentTraceparent, inSpan, metrics, secondsSince } from '@eop/telemetry'
 import { DB, type Db, inTransaction } from './db.js'
 import { PAYMENT_PROVIDER, type PaymentProvider } from './provider.js'
 
@@ -17,6 +18,7 @@ export interface PaymentRow {
   customer_id: string | null
   cancel_requested: boolean
   attempts: number
+  trace_parent: string | null
 }
 
 const MAX_RETRY_MS = 60_000
@@ -50,8 +52,8 @@ export class Payments {
       await this.record(event.id, orderId, async (tx, row) => {
         if (!row) {
           await tx.$executeRaw`
-            INSERT INTO payment (order_id, status, amount_cents, customer_id)
-            VALUES (${orderId}::uuid, 'CHARGING', ${totalCents}, ${customerId})`
+            INSERT INTO payment (order_id, status, amount_cents, customer_id, trace_parent)
+            VALUES (${orderId}::uuid, 'CHARGING', ${totalCents}, ${customerId}, ${currentTraceparent() ?? null})`
         } else if (row.status === 'CHARGING' && row.customer_id === null) {
           // Started by v0.2, which kept the customer only in the event.
           await tx.$executeRaw`UPDATE payment SET customer_id = ${customerId} WHERE order_id = ${orderId}::uuid`
@@ -76,7 +78,8 @@ export class Payments {
           }
         } else if (row.status === 'SUCCEEDED') {
           await tx.$executeRaw`
-            UPDATE payment SET status = 'REFUNDING', lease_until = NULL, updated_at = now()
+            UPDATE payment SET status = 'REFUNDING', lease_until = NULL, updated_at = now(),
+              trace_parent = ${currentTraceparent() ?? null}
             WHERE order_id = ${orderId}::uuid`
         }
       })
@@ -94,15 +97,37 @@ export class Payments {
         ORDER BY lease_until NULLS FIRST, order_id
         LIMIT ${limit}
         FOR UPDATE SKIP LOCKED)
-      RETURNING order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts`
+      RETURNING order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts, trace_parent`
+  }
+
+  // Rows waiting for a provider call and the age of the oldest, for the PaymentsStuck alert. A
+  // refund waits since the cancellation (updated_at), a charge since the reservation.
+  async measure(): Promise<void> {
+    const rows = await this.db.$queryRaw<{ status: string; pending: number; oldest: number }[]>`
+      SELECT status::text AS status, count(*)::int AS pending,
+        EXTRACT(EPOCH FROM now() - min(CASE WHEN status = 'CHARGING' THEN created_at ELSE updated_at END))::float8 AS oldest
+      FROM payment WHERE status IN ('CHARGING', 'REFUNDING') GROUP BY status`
+    for (const status of ['CHARGING', 'REFUNDING']) {
+      metrics.paymentsPending.set({ status }, rows.find((r) => r.status === status)?.pending ?? 0)
+    }
+    metrics.paymentsOldest.set(Math.max(0, ...rows.map((r) => r.oldest)))
   }
 
   // Makes the provider call a claimed row waits for and records the outcome. A failure moves the
   // lease to the next attempt: `retryMs` after the first failure, doubling up to a minute.
   async settle(row: PaymentRow, retryMs = 1_000): Promise<void> {
     try {
-      if (row.status === 'CHARGING') await this.charge(row)
-      else if (row.payment_id) await this.refund(row.order_id, row.payment_id)
+      await inSpan(
+        row.status === 'CHARGING' ? 'charge payment' : 'refund payment',
+        {
+          parent: contextOf(row.trace_parent),
+          attributes: { 'eop.order.id': row.order_id, 'eop.attempt': row.attempts },
+        },
+        async () => {
+          if (row.status === 'CHARGING') await this.charge(row)
+          else if (row.payment_id) await this.refund(row.order_id, row.payment_id)
+        },
+      )
     } catch (error) {
       const delay = Math.min(retryMs * 2 ** Math.max(row.attempts - 1, 0), MAX_RETRY_MS)
       await this.db.$executeRaw`
@@ -114,7 +139,7 @@ export class Payments {
 
   private async charge(row: PaymentRow): Promise<void> {
     const orderId = row.order_id
-    const result = await this.provider.charge(orderId, row.customer_id ?? '', row.amount_cents)
+    const result = await timed('charge', () => this.provider.charge(orderId, row.customer_id ?? '', row.amount_cents))
     const refund = await this.locked(orderId, async (tx, current) => {
       if (current?.status !== 'CHARGING') return null
       if (result.status === 'declined') {
@@ -150,7 +175,7 @@ export class Payments {
   }
 
   private async refund(orderId: string, paymentId: string): Promise<void> {
-    await this.provider.refund(paymentId)
+    await timed('refund', () => this.provider.refund(paymentId))
     await this.locked(orderId, async (tx, current) => {
       if (current?.status !== 'REFUNDING') return
       await tx.$executeRaw`
@@ -177,9 +202,22 @@ export class Payments {
     return inTransaction(this.db)(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderId}))`
       const [row] = await tx.$queryRaw<PaymentRow[]>`
-        SELECT order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts
+        SELECT order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts, trace_parent
         FROM payment WHERE order_id = ${orderId}::uuid`
       return step(tx, row)
     })
+  }
+}
+
+async function timed<T>(operation: 'charge' | 'refund', call: () => Promise<T>): Promise<T> {
+  const started = performance.now()
+  try {
+    const result = await call()
+    const declined = (result as { status?: string } | undefined)?.status === 'declined'
+    metrics.providerDuration.observe({ operation, outcome: declined ? 'declined' : 'ok' }, secondsSince(started))
+    return result
+  } catch (error) {
+    metrics.providerDuration.observe({ operation, outcome: 'error' }, secondsSince(started))
+    throw error
   }
 }

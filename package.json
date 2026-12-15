@@ -7,6 +7,7 @@
   },
   "workspaces": [
     "packages/contracts",
+    "packages/telemetry",
     "packages/messaging",
     "packages/outbox",
     "apps/orders",

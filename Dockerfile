@@ -12,6 +12,7 @@ FROM base AS deps
 WORKDIR /repo
 COPY package.json package-lock.json .npmrc ./
 COPY packages/contracts/package.json packages/contracts/
+COPY packages/telemetry/package.json packages/telemetry/
 COPY packages/messaging/package.json packages/messaging/
 COPY packages/outbox/package.json packages/outbox/
 COPY apps/orders/package.json apps/orders/
@@ -24,7 +25,7 @@ COPY tsconfig.base.json ./
 COPY packages packages
 COPY apps apps
 ARG APP
-RUN npm run build -w packages/contracts -w packages/messaging -w packages/outbox -w apps/${APP}
+RUN npm run build -w packages/contracts -w packages/telemetry -w packages/messaging -w packages/outbox -w apps/${APP}
 
 FROM deps AS prod-deps
 ARG APP

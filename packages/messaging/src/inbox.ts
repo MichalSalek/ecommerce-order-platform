@@ -1,3 +1,4 @@
+import { metrics } from '@eop/telemetry'
 import type { SqlClient } from './sql.js'
 
 // Kafka delivers at least once: after a crash or a rebalance the same message comes again. Each
@@ -7,5 +8,6 @@ export async function claimInbox(tx: SqlClient, consumer: string, messageId: str
   const inserted = await tx.$executeRaw`
     INSERT INTO inbox_message (consumer, message_id) VALUES (${consumer}, ${messageId}::uuid)
     ON CONFLICT DO NOTHING`
+  if (inserted !== 1) metrics.inboxDuplicates.inc({ consumer })
   return inserted === 1
 }

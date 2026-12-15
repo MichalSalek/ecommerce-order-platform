@@ -31,6 +31,8 @@ model Payment {
   // Provider calls made so far, and until when the row is taken by a worker or waits for its retry.
   attempts        Int           @default(0)
   leaseUntil      DateTime?     @map("lease_until") @db.Timestamptz(3)
+  // W3C traceparent of the event that asked for the provider call; the worker continues that trace.
+  traceParent     String?       @map("trace_parent")
   createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(3)
 

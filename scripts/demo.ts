@@ -7,6 +7,8 @@ const GATEWAY = process.env.GATEWAY_URL
 const ORDERS = GATEWAY ?? process.env.ORDERS_URL ?? 'http://localhost:3001'
 const INVENTORY = GATEWAY ?? process.env.INVENTORY_URL ?? 'http://localhost:3002'
 const PAYMENTS = GATEWAY ?? process.env.PAYMENTS_URL ?? 'http://localhost:3003'
+// Where the trace links point; the services answer with X-Trace-Id when they export traces.
+const JAEGER = process.env.JAEGER_URL ?? 'http://localhost:16686'
 const FINAL = ['CONFIRMED', 'REJECTED', 'CANCELLED']
 
 interface Order {
@@ -22,7 +24,11 @@ async function place(customerId: string, sku: string, quantity: number, key: str
     body: JSON.stringify({ customerId, items: [{ sku, quantity }] }),
   })
   if (response.status >= 400) throw new Error(`POST /orders: ${response.status} ${await response.text()}`)
-  return { status: response.status, order: (await response.json()) as Order }
+  return {
+    status: response.status,
+    order: (await response.json()) as Order,
+    traceId: response.headers.get('x-trace-id'),
+  }
 }
 
 async function settled(id: string): Promise<Order> {
@@ -105,6 +111,7 @@ const slow = await place('slow-bank', 'carafe', 1)
 report('payment slower than the timeout', outcome(await settled(slow.order.id)), 'CANCELLED (payment_timeout)')
 report('stock after the timeout', String(await stockSettlesAt('carafe', 20)), '20')
 report('late charge', await paymentSettles(slow.order.id), 'REFUNDED')
+if (slow.traceId) console.log(`      the whole story of that order in one trace: ${JAEGER}/trace/${slow.traceId}`)
 
 const BUYERS = 50
 const UNITS = 10

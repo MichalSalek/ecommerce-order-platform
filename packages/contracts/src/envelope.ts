@@ -10,6 +10,10 @@ export const envelopeSchema = z.object({
   source: z.string().min(1),
   occurredAt: z.iso.datetime(),
   payload: z.unknown(),
+  // W3C trace context of the transaction that wrote the event. Optional, and a malformed value is
+  // dropped rather than rejected: tracing must never send a message to the dead-letter topic.
+  // Consumers of v0.2 strip the unknown field, so old and new versions read each other's events.
+  traceparent: z.string().max(256).optional().catch(undefined),
 })
 
 export type Envelope<N extends EventName = EventName> = {
@@ -20,6 +24,7 @@ export type Envelope<N extends EventName = EventName> = {
   source: string
   occurredAt: string
   payload: PayloadOf<N>
+  traceparent?: string
 }
 
 export type AnyEnvelope = { [N in EventName]: Envelope<N> & { name: N } }[EventName]

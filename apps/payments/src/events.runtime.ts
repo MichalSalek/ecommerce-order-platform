@@ -22,6 +22,7 @@ export class PaymentsEvents implements OnApplicationBootstrap, OnApplicationShut
         topics: [TOPICS.inventory, TOPICS.orders],
         handler: (event) => payments.handle(event),
       },
+      jobs: [{ name: 'measuring the payments backlog', everyMs: 5_000, run: () => payments.measure() }],
       workers: [
         new PaymentWorker(payments, {
           pollMs: config.PAYMENT_POLL_MS,

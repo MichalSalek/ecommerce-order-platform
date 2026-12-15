@@ -26,6 +26,13 @@ describe('event contracts', () => {
     expect(() => parseEvent('{not json')).toThrow(ContractError)
   })
 
+  it('keeps the trace context of an event and drops a malformed one instead of rejecting the event', () => {
+    const event = createEvent('OrderConfirmed@1', 'orders', { orderId })
+    const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+    expect(parseEvent(JSON.stringify({ ...event, traceparent })).traceparent).toBe(traceparent)
+    expect(parseEvent(JSON.stringify({ ...event, traceparent: 42 })).traceparent).toBeUndefined()
+  })
+
   // Stored examples are what older producers wrote. If a schema change makes one of them fail,
   // consumers would send real messages to the dead-letter topic after a deploy.
   it('still reads every stored example of every event version', () => {

@@ -81,10 +81,11 @@ ok    product out of stock               REJECTED (out_of_stock)
 ok    payment slower than the timeout    CANCELLED (payment_timeout)
 ok    stock after the timeout            20
 ok    late charge                        REFUNDED
+      the whole story of that order in one trace: http://localhost:16686/trace/<trace id>
 ok    flash sale: 50 buyers, 10 units    CONFIRMED 10, REJECTED 40, left 0
 ```
 
-The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) and `:3003/docs` (payments). `docker compose --profile tools up -d` adds a Kafka UI on `http://localhost:8080` to browse topics, messages and consumer lag.
+The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) and `:3003/docs` (payments). `docker compose --profile tools up -d` adds a Kafka UI on `http://localhost:8080` to browse topics, messages and consumer lag. Jaeger on `http://localhost:16686` shows the traces, and every service serves its metrics on `GET /metrics`.
 
 A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack). If a port is taken, move it, for example `ORDERS_PORT=3011 docker compose up --build --detach --wait` and `ORDERS_URL=http://localhost:3011 npm run demo` (also `INVENTORY_PORT`, `PAYMENTS_PORT`).
 
@@ -184,6 +185,18 @@ Events are versioned (`OrderPlaced@1`) and validated with Zod on both ends ([`ev
 
 The services use [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript), wrapped in a small module of their own ([`packages/messaging`](packages/messaging/src)). The Kafka transport built into NestJS depends on `kafkajs`, whose last release came out in February 2023. The producer is idempotent, so a retry inside the client cannot duplicate or reorder messages within a partition.
 
+### Following one order through three services
+
+**What usually happens:** automatic OpenTelemetry instrumentation follows HTTP calls between services, with the trace context in a header. Here the services never call each other: an order crosses them as events, through an outbox table and Kafka, and some steps run later from a loop of their own, so the trace would end at the first event. The Kafka client used here has no instrumentation at all.
+
+**What happens here:** the trace context travels with the work ([`packages/telemetry`](packages/telemetry/src)). A request's span continues the caller's `traceparent` header, and its trace id goes back in `X-Trace-Id`. `appendToOutbox` stores the caller's `traceparent` inside the event. The relay publishes each event in a producer span under it and passes that span in a Kafka header, and the consumer runs the handler in a consumer span under the header, so the events the handler writes carry the trace on. Work that waits in a table keeps it too: the payments worker continues the trace stored on the payment row, and the timeout job the one stored on the order. Prisma's own spans show every query under the step that made it. Spans leave over OTLP only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; Compose sends them to Jaeger.
+
+**What it gives:** one trace per order, from `POST /orders` through every consumer group to the refund of a late charge; the demo prints the link to that one. [The saga test](test/saga.int-spec.ts) places an order with a known trace id and checks that the request, the events of all three topics, the three consumer groups and the payment worker all belong to it.
+
+### What the services measure
+
+Each service serves Prometheus metrics on `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)): request duration by route template (never by raw URL, which would make one series per order), message attempts by event and outcome (handled, retried, dead-lettered) with their duration, duplicates the inbox skipped, published events, the outbox backlog and the age of its oldest event, orders by final state with the saga's duration, provider calls by outcome, and payments waiting for a provider call. The backlog numbers come from a query every five seconds, so every pod of a service reports the same value for its database. Prometheus, Grafana and the alerts on top of these come next.
+
 ### Kafka and databases on Kubernetes: operators, not hand-made StatefulSets
 
 **What usually happens:** Kafka and PostgreSQL are installed from generic charts, topics are created by whichever application starts first, and failover, upgrades and credentials are left to scripts.
@@ -236,6 +249,7 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 | Can a cancellation and a slow charge both take money?   | [Payments with the provider's answer held back](test/payments.int-spec.ts)                                                     |
 | Is a charge lost when the worker dies mid-call?         | [A lease taken and never released, then another worker](test/payments.int-spec.ts)                                             |
 | Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)                                  |
+| Can one order be followed through all three services?   | [An order sent with a known trace id, then its spans and metrics](test/saga.int-spec.ts)                                       |
 | Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                             |
 | Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml)         |
 | Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                                     |
@@ -270,7 +284,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 ## Next
 
-Tracing and metrics with OpenTelemetry, Prometheus and Grafana together with k6 load tests of the flash sale, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+Prometheus, Grafana and alerts on the cluster, a Redis gate for the flash sale and k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
 
 ## License
 

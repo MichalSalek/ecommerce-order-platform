@@ -8,6 +8,7 @@ import {
   KafkaEventPublisher,
   type KafkaLogin,
 } from '@eop/messaging'
+import { metrics } from '@eop/telemetry'
 import { prune } from './prune.js'
 import { OutboxRelay, type RunInTransaction } from './relay.js'
 
@@ -26,6 +27,7 @@ export interface RuntimeOptions {
 
 const FLUSH_MS = 5_000
 const PRUNE_EVERY_MS = 60_000
+const MEASURE_EVERY_MS = 5_000
 
 // Everything that moves events in and out of one service: the outbox relay, the consumer, the
 // periodic jobs (including pruning of the outbox and the inbox) and the workers. Stopping happens in reverse: no new messages first, then the jobs
@@ -63,6 +65,7 @@ export class EventRuntime {
     const jobs = [
       ...(this.options.jobs ?? []),
       { name: 'pruning the outbox and the inbox', everyMs: PRUNE_EVERY_MS, run: () => prune(this.options.transaction) },
+      { name: 'measuring the outbox', everyMs: MEASURE_EVERY_MS, run: () => measureOutbox(this.options.transaction) },
     ]
     for (const job of jobs) {
       this.timers.push(setInterval(() => this.runJob(job.name, job.run), job.everyMs))
@@ -99,4 +102,16 @@ export class EventRuntime {
       await this.publisher.disconnect()
     }
   }
+}
+
+// The backlog the relay has not published yet; the partial index on unpublished rows keeps this cheap.
+async function measureOutbox(transaction: RunInTransaction): Promise<void> {
+  const [row] = await transaction(
+    async (tx) =>
+      await tx.$queryRaw<{ pending: number; oldest: number }[]>`
+        SELECT count(*)::int AS pending, COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS oldest
+        FROM outbox_event WHERE published_at IS NULL`,
+  )
+  metrics.outboxPending.set(row?.pending ?? 0)
+  metrics.outboxOldest.set(row?.oldest ?? 0)
 }

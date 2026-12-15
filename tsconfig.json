@@ -6,7 +6,8 @@
     "paths": {
       "@eop/contracts": ["./packages/contracts/src/index.ts"],
       "@eop/messaging": ["./packages/messaging/src/index.ts"],
-      "@eop/outbox": ["./packages/outbox/src/index.ts"]
+      "@eop/outbox": ["./packages/outbox/src/index.ts"],
+      "@eop/telemetry": ["./packages/telemetry/src/index.ts"]
     }
   },
   "include": ["test", "scripts", "vitest.config.ts"]

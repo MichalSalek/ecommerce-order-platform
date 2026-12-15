@@ -1,6 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import type { INestApplication } from '@nestjs/common'
 import { createKafka } from '@eop/messaging'
+import { startTracing } from '@eop/telemetry'
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp as createInventory } from '../apps/inventory/src/main.js'
 import { loadConfig as inventoryConfig } from '../apps/inventory/src/config.js'
@@ -11,6 +13,10 @@ import { loadConfig as paymentsConfig } from '../apps/payments/src/config.js'
 import { eventually, startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
 
 const ORDER_TIMEOUT_MS = 6_000
+
+// The three services run in this process and share one tracer provider, which keeps every span.
+const spans = new InMemorySpanExporter()
+const stopTracing = startTracing('saga-test', [new SimpleSpanProcessor({ exporter: spans })])
 
 describe('order saga across three services', () => {
   let pg: TestPostgres
@@ -48,6 +54,7 @@ describe('order saga across three services', () => {
 
   afterAll(async () => {
     for (const app of apps) await app.close()
+    await stopTracing()
     await Promise.all([pg?.container.stop(), kafka?.container.stop()])
   })
 
@@ -88,6 +95,61 @@ describe('order saga across three services', () => {
     expect(await settled(body.id)).toMatchObject({ status: 'CONFIRMED' })
     expect((await stock('mugs')).available).toBe(before - 2)
     expect((await payment(body.id)).status).toBe('SUCCEEDED')
+  })
+
+  it('follows an order through the three services in one trace and counts it', async () => {
+    const traceId = randomBytes(16).toString('hex')
+    const response = await fetch(`${orders}/orders`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'idempotency-key': randomUUID(),
+        traceparent: `00-${traceId}-${randomBytes(8).toString('hex')}-01`,
+      },
+      body: JSON.stringify({ customerId: 'cust-traced', items: [{ sku: 'mugs', quantity: 1 }] }),
+    })
+    expect(response.headers.get('x-trace-id')).toBe(traceId)
+    const { id } = (await response.json()) as { id: string }
+    expect(await settled(id)).toMatchObject({ status: 'CONFIRMED' })
+    // The order's request, its event in every outbox, every consumer group and the payment
+    // worker all hang in one trace, with the database calls under them.
+    const traced = await eventually(
+      async () => spans.getFinishedSpans().filter((span) => span.spanContext().traceId === traceId),
+      (found) => found.some((span) => span.name === 'process payments.events.v1'),
+      10_000,
+    )
+    const names = new Set(traced.map((span) => span.name))
+    for (const name of [
+      'POST /orders',
+      'send orders.events.v1',
+      'process orders.events.v1',
+      'send inventory.events.v1',
+      'process inventory.events.v1',
+      'charge payment',
+      'send payments.events.v1',
+      'process payments.events.v1',
+      'prisma:client:db_query',
+    ]) {
+      expect(names).toContain(name)
+    }
+    const groups = traced.map((span) => span.attributes['messaging.consumer.group.name']).filter(Boolean)
+    expect(new Set(groups)).toEqual(new Set(['orders', 'inventory', 'payments']))
+
+    const metrics = await (await fetch(`${orders}/metrics`)).text()
+    const series = (name: string, labels: Record<string, string>) =>
+      metrics
+        .split('\n')
+        .some(
+          (line) =>
+            line.startsWith(`${name}{`) && Object.entries(labels).every(([k, v]) => line.includes(`${k}="${v}"`)),
+        )
+    expect(series('http_server_request_duration_seconds_count', { route: '/orders', status_code: '201' })).toBe(true)
+    expect(series('eop_orders_finished_total', { status: 'CONFIRMED' })).toBe(true)
+    expect(series('eop_saga_duration_seconds_count', { status: 'CONFIRMED' })).toBe(true)
+    expect(series('eop_messages_total', { event: 'InventoryReserved@1', outcome: 'ok' })).toBe(true)
+    expect(series('eop_outbox_published_total', { topic: 'orders.events.v1' })).toBe(true)
+    expect(series('eop_payment_provider_duration_seconds_count', { operation: 'charge', outcome: 'ok' })).toBe(true)
+    expect(metrics).toContain('eop_outbox_pending_events ')
   })
 
   it('returns the first order for a retried request with the same Idempotency-Key', async () => {

@@ -10,6 +10,7 @@ export default defineConfig({
       '@eop/contracts': src('contracts'),
       '@eop/messaging': src('messaging'),
       '@eop/outbox': src('outbox'),
+      '@eop/telemetry': src('telemetry'),
     },
   },
   test: {

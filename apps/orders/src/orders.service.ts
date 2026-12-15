@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { ConflictException, Inject, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common'
 import { createEvent, TOPICS } from '@eop/contracts'
 import { appendToOutbox } from '@eop/outbox'
+import { currentTraceparent } from '@eop/telemetry'
 import { CONFIG, type OrdersConfig } from './config.js'
 import { DB, type Db } from './db.js'
 import { Prisma } from './generated/prisma/client.js'
@@ -62,6 +63,7 @@ export class OrdersService {
             status: 'PENDING',
             totalCents,
             expiresAt: new Date(now.getTime() + this.config.ORDER_TIMEOUT_MS),
+            traceParent: currentTraceparent() ?? null,
             items: { create: lines },
           },
         })

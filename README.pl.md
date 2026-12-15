@@ -60,10 +60,11 @@ ok    product out of stock               REJECTED (out_of_stock)
 ok    payment slower than the timeout    CANCELLED (payment_timeout)
 ok    stock after the timeout            20
 ok    late charge                        REFUNDED
+      the whole story of that order in one trace: http://localhost:16686/trace/<trace id>
 ok    flash sale: 50 buyers, 10 units    CONFIRMED 10, REJECTED 40, left 0
 ```
 
-Dokumentacja API w OpenAPI jest pod `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) i `:3003/docs` (payments). `docker compose --profile tools up -d` dodaje Kafka UI pod `http://localhost:8080`, w którym widać topiki, wiadomości i lag konsumentów.
+Dokumentacja API w OpenAPI jest pod `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) i `:3003/docs` (payments). `docker compose --profile tools up -d` dodaje Kafka UI pod `http://localhost:8080`, w którym widać topiki, wiadomości i lag konsumentów. Jaeger pod `http://localhost:16686` pokazuje ślady (traces), a każda usługa udostępnia metryki pod `GET /metrics`.
 
 Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient o id zaczynającym się od `slow` ma płatność trwającą dłużej niż czas na zamówienie (w stosie Compose 5 sekund). Jeśli port jest zajęty, można ustawić inny, na przykład `ORDERS_PORT=3011 docker compose up --build --detach --wait` i `ORDERS_URL=http://localhost:3011 npm run demo` (analogicznie `INVENTORY_PORT` i `PAYMENTS_PORT`).
 
@@ -139,7 +140,7 @@ NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www
 
 **Jak zwykle bywa:** zamówienie czeka na płatność w nieskończoność albo limit czasu je anuluje, gdy obciążenie karty jeszcze trwa, i klient płaci za nic.
 
-**Jak jest tutaj:** tylko usługa zamówień anuluje zamówienia, którym minął czas. Wtedy publikuje `OrderCancelled`: magazyn zwraca towar, a płatności zwracają pieniądze albo, jeśli anulowanie dotarło pierwsze, zapisują zamówienie jako pominięte, żeby za tę rezerwację nigdy nie pobrać pieniędzy. Operatora płatności nie wywołuje ani kod wewnątrz transakcji bazy, ani handler Kafki. Handler tylko zapisuje, co ma się stać (`CHARGING` albo, po anulowaniu, `REFUNDING`), i kończy pracę. Takie wiersze pobiera [worker](apps/payments/src/worker.ts), który na czas pracy bierze je w dzierżawę (lease), wywołuje operatora i zapisuje wynik. Anulowanie, które przyjdzie, zanim worker weźmie wiersz, pomija obciążenie. Anulowanie, które przyjdzie w trakcie obciążenia, zostaje odnotowane w tym wierszu, a pieniądze wracają, gdy tylko obciążenie się uda. Każdy krok zakłada na zamówienie tę samą blokadę (advisory lock), więc przy każdej kolejności zdarzeń zamówienie zawsze kończy się w jednym spójnym stanie ([`Payments`](apps/payments/src/payments.ts)). Nieudane wywołanie jest powtarzane po coraz dłuższej przerwie. Jeśli worker padnie w trakcie wywołania, jego dzierżawa wygaśnie i wywołanie powtórzy inny pod. Operator dostaje id zamówienia jako klucz idempotencji, więc obciąża tylko raz.
+**Jak jest tutaj:** tylko usługa zamówień anuluje zamówienia, którym minął czas. Wtedy publikuje `OrderCancelled`: magazyn zwraca towar, a płatności zwracają pieniądze albo, jeśli anulowanie dotarło pierwsze, zapisują zamówienie jako pominięte, żeby za tę rezerwację nigdy nie pobrać pieniędzy. Operatora płatności nie wywołuje ani kod wewnątrz transakcji bazy, ani handler Kafki. Handler tylko zapisuje, co ma się stać (`CHARGING` albo, po anulowaniu, `REFUNDING`), i kończy pracę. Takie wiersze pobiera [worker](apps/payments/src/worker.ts), który na czas pracy bierze je w dzierżawę (lease), wywołuje operatora i zapisuje wynik. Jeśli anulowanie przyjdzie, zanim worker weźmie wiersz, do obciążenia w ogóle nie dojdzie. Anulowanie, które przyjdzie w trakcie obciążenia, zostaje odnotowane w tym wierszu, a pieniądze wracają, gdy tylko obciążenie się uda. Każdy krok zakłada na zamówienie tę samą blokadę (advisory lock), więc przy każdej kolejności zdarzeń zamówienie zawsze kończy się w jednym spójnym stanie ([`Payments`](apps/payments/src/payments.ts)). Nieudane wywołanie jest powtarzane po coraz dłuższej przerwie. Jeśli worker padnie w trakcie wywołania, jego dzierżawa wygaśnie i wywołanie powtórzy inny pod. Operator dostaje id zamówienia jako klucz idempotencji, więc obciąża tylko raz.
 
 **Co to daje:** [test end-to-end](test/saga.int-spec.ts) składa zamówienie z płatnością, która trwa za długo, i sprawdza, czy zostało anulowane z powodem `payment_timeout`, towar wrócił na stan, a spóźniona płatność została zwrócona. [Test płatności](test/payments.int-spec.ts) wstrzymuje odpowiedź operatora i wymusza kolejno każdy możliwy układ zdarzeń: anulowanie w trakcie obciążenia, przed nim i po nim, nieudane wywołanie, awarię workera, który trzymał dzierżawę, oraz odrzuconą kartę.
 
@@ -162,6 +163,18 @@ Zdarzenia mają wersje (`OrderPlaced@1`) i są walidowane Zodem po obu stronach 
 ### Klient Kafki
 
 Usługi korzystają z [`@confluentinc/kafka-javascript`](https://github.com/confluentinc/confluent-kafka-javascript) opakowanego we własny, mały moduł ([`packages/messaging`](packages/messaging/src)). Transport Kafki wbudowany w NestJS opiera się na `kafkajs`, którego ostatnie wydanie ukazało się w lutym 2023. Producent jest idempotentny, więc ponowienie wewnątrz klienta nie zdubluje ani nie przestawi wiadomości w partycji.
+
+### Jedno zamówienie w trzech usługach
+
+**Jak zwykle bywa:** automatyczna instrumentacja OpenTelemetry śledzi wywołania HTTP między usługami, a kontekst śladu przekazuje w nagłówku. Tutaj usługi nigdy nie wywołują się nawzajem: zamówienie wędruje między nimi jako zdarzenia, przez tabelę outbox i Kafkę, a część kroków wykonują później osobne pętle działające w tle, więc ślad urwałby się na pierwszym zdarzeniu. Używany tu klient Kafki nie ma żadnej instrumentacji.
+
+**Jak jest tutaj:** kontekst śladu wędruje razem z każdym krokiem zamówienia ([`packages/telemetry`](packages/telemetry/src)). Span żądania przejmuje kontekst z nagłówka `traceparent` wywołującego, a identyfikator śladu wraca w nagłówku `X-Trace-Id`. `appendToOutbox` zapisuje `traceparent` wywołującego w zdarzeniu. Relay publikuje każde zdarzenie w spanie producenta podpiętym pod ten kontekst i przekazuje ten span w nagłówku wiadomości Kafki. Konsument wykonuje handler w spanie konsumenta, który przejmuje kontekst z tego nagłówka, więc zdarzenia zapisane przez handler niosą ślad dalej. Kroki, które czekają w tabeli, też go zachowują: worker płatności kontynuuje ślad zapisany w wierszu płatności, a zadanie pilnujące czasu ślad zapisany w zamówieniu. Prisma tworzy własne spany, więc każde zapytanie widać pod krokiem, który je wykonał. Spany są wysyłane przez OTLP tylko wtedy, gdy ustawiono `OTEL_EXPORTER_OTLP_ENDPOINT`. W Compose trafiają do Jaegera.
+
+**Co to daje:** jeden ślad na zamówienie, od `POST /orders` przez każdą grupę konsumentów aż do zwrotu spóźnionego obciążenia. Demo wypisuje odnośnik do takiego śladu dla zamówienia ze spóźnioną płatnością. [Test sagi](test/saga.int-spec.ts) składa zamówienie ze znanym identyfikatorem śladu i sprawdza, czy są w nim spany żądania, zdarzeń ze wszystkich trzech topików, trzech grup konsumentów i workera płatności.
+
+### Co mierzą usługi
+
+Każda usługa udostępnia metryki Prometheusa pod `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)). Są wśród nich czas obsługi żądań w podziale na szablony tras (a nie na pełne adresy, bo każde zamówienie dawałoby osobną serię), próby obsługi wiadomości według zdarzenia i wyniku (obsłużona, ponowiona, wysłana do dead-letter) razem z ich czasem, duplikaty pominięte przez inbox i opublikowane zdarzenia. Do tego dochodzą zaległości outboxa i wiek najstarszego zdarzenia, zamówienia według stanu końcowego razem z czasem sagi, wywołania operatora płatności według wyniku oraz płatności czekające na wywołanie. Każdy pod liczy zaległości zapytaniem do bazy co pięć sekund, więc wszystkie pody jednej usługi podają tę samą wartość. Prometheus, Grafana i alerty oparte na tych metrykach dojdą w kolejnym kroku.
 
 ### Kafka i bazy na Kubernetesie: operatory zamiast ręcznych StatefulSetów
 
@@ -215,6 +228,7 @@ Usługi stoją za [Envoy Gateway](https://gateway.envoyproxy.io/) skonfigurowany
 | Czy anulowanie w trakcie wolnego obciążenia może skończyć się pobraniem pieniędzy bez zwrotu? | [Płatności ze wstrzymaną odpowiedzią operatora](test/payments.int-spec.ts)                                                                                |
 | Czy obciążenie ginie, gdy worker padnie w trakcie wywołania?                                  | [Dzierżawa wzięta i nigdy niezwolniona, potem inny worker](test/payments.int-spec.ts)                                                                     |
 | Czy trzy usługi zgadzają się co do każdego wyniku?                                            | [Test sagi: trzy aplikacje NestJS, PostgreSQL i Kafka w Testcontainers](test/saga.int-spec.ts)                                                            |
+| Czy jedno zamówienie da się prześledzić we wszystkich trzech usługach?                        | [Zamówienie wysłane ze znanym identyfikatorem śladu, potem jego spany i metryki](test/saga.int-spec.ts)                                                   |
 | Czy spakowany system działa?                                                                  | CI uruchamia stos z Docker Compose i puszcza na nim [demo](scripts/demo.ts)                                                                               |
 | Czy system przetrwa aktualizację i usuwanie podów?                                            | [Zamówienia składane w trakcie aktualizacji i usuwania podów, a potem sprawdzane](scripts/under-load.ts), w [pipeline klastra](.github/workflows/k8s.yml) |
 | Czy jedna usługa może sięgnąć do bazy innej usługi?                                           | [Próby połączeń z poda zamówień i z gołego poda](scripts/k8s-isolation.sh), w tym samym pipeline                                                          |
@@ -249,7 +263,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 ## Dalej
 
-Śledzenie i metryki z OpenTelemetry, Prometheusem i Grafaną razem z testami obciążeniowymi wyprzedaży w k6, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
+Następne będą Prometheus, Grafana i alerty na klastrze, bramka wyprzedaży w Redisie i testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
 
 ## Licencja
 

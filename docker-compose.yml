@@ -16,6 +16,16 @@ x-migrate: &migrate
       condition: service_healthy
 
 services:
+  # Traces of the three services, in memory: http://localhost:16686. The services do not wait for
+  # it; spans sent while it is away are dropped.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports: ['127.0.0.1:16686:16686']
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://localhost:13133/status']
+      interval: 3s
+      retries: 20
+
   postgres:
     image: postgres:17.12
     environment:
@@ -71,6 +81,7 @@ services:
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
       KAFKA_BROKERS: kafka:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       ORDER_TIMEOUT_MS: ${ORDER_TIMEOUT_MS:-5000}
     ports: ['127.0.0.1:${ORDERS_PORT:-3001}:3001']
     healthcheck:
@@ -102,6 +113,7 @@ services:
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/inventory
       KAFKA_BROKERS: kafka:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     ports: ['127.0.0.1:${INVENTORY_PORT:-3002}:3002']
     healthcheck:
       test:
@@ -132,6 +144,7 @@ services:
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/payments
       KAFKA_BROKERS: kafka:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
     ports: ['127.0.0.1:${PAYMENTS_PORT:-3003}:3003']
     healthcheck:
       test:

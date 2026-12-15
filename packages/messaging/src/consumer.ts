@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common'
 import { type AnyEnvelope, ContractError, dlqTopic, PARTITIONS, parseEvent } from '@eop/contracts'
 import kafkaClient from '@confluentinc/kafka-javascript'
+import { contextOf, inSpan, metrics, secondsSince, SpanKind } from '@eop/telemetry'
 import type { Kafka } from './kafka.js'
 import { isTransient } from './transient.js'
 
@@ -96,6 +97,7 @@ export class EventConsumer {
           event = parseEvent(value)
         } catch (error) {
           await this.deadLetterOrWait(pause, topic, partition, message.offset, value, message.key, error, 1)
+          metrics.messages.inc({ topic, event: 'unknown', outcome: 'dead_letter' })
           return
         }
         const key = `${topic}/${partition}`
@@ -103,11 +105,34 @@ export class EventConsumer {
         const state =
           previous?.offset === message.offset ? previous : { offset: message.offset, attempts: 0, failures: 0 }
         state.attempts++
+        const labels = { topic, event: event.name }
+        const started = performance.now()
         try {
-          await this.handler(event)
+          await inSpan(
+            `process ${topic}`,
+            {
+              kind: SpanKind.CONSUMER,
+              parent: contextOf(headerText(message.headers?.traceparent) ?? event.traceparent),
+              attributes: {
+                'messaging.system': 'kafka',
+                'messaging.operation.type': 'process',
+                'messaging.destination.name': topic,
+                'messaging.destination.partition.id': String(partition),
+                'messaging.kafka.offset': Number(message.offset),
+                'messaging.message.id': event.id,
+                'messaging.consumer.group.name': this.options.groupId,
+                'eop.event': event.name,
+                'eop.attempt': state.attempts,
+              },
+            },
+            () => this.handler(event),
+          )
+          metrics.messageDuration.observe(labels, secondsSince(started))
+          metrics.messages.inc({ ...labels, outcome: 'ok' })
           this.failing.delete(key)
           return
         } catch (error) {
+          metrics.messageDuration.observe(labels, secondsSince(started))
           // Only permanent failures count towards maxAttempts, so a long outage does not use them up.
           const transient = !(error instanceof ContractError) && isTransient(error)
           if (!transient) state.failures++
@@ -122,9 +147,11 @@ export class EventConsumer {
               error,
               state.attempts,
             )
+            metrics.messages.inc({ ...labels, outcome: 'dead_letter' })
             this.failing.delete(key)
             return
           }
+          metrics.messages.inc({ ...labels, outcome: 'retry' })
           this.failing.set(key, state)
           const delay = Math.min(this.backoffMs * 2 ** (state.attempts - 1), MAX_BACKOFF_MS)
           // While stopping, the offset simply stays uncommitted and the next owner retries.
@@ -203,4 +230,9 @@ export class EventConsumer {
     await this.consumer.disconnect()
     await this.dlq.disconnect()
   }
+}
+
+function headerText(value: Buffer | string | (Buffer | string)[] | undefined): string | undefined {
+  const first = Array.isArray(value) ? value[0] : value
+  return first === undefined ? undefined : first.toString()
 }

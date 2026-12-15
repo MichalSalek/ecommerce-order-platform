@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common'
 import type { Envelope } from '@eop/contracts'
 import type { EventPublisher, SqlClient } from '@eop/messaging'
+import { metrics } from '@eop/telemetry'
 
 export type RunInTransaction = <R>(fn: (tx: SqlClient) => Promise<R>) => Promise<R>
 
@@ -42,21 +43,24 @@ export class OutboxRelay {
   // broker accepted the batch but before the commit, the batch is published again on restart:
   // at-least-once, and the consumers' inbox absorbs the duplicate.
   async relayOnce(): Promise<number> {
-    return this.transaction(async (tx) => {
+    const runs = await this.transaction(async (tx) => {
       const [lock] = await tx.$queryRaw<
         { locked: boolean }[]
       >`SELECT pg_try_advisory_xact_lock(${RELAY_LOCK}) AS locked`
-      if (!lock?.locked) return 0
+      if (!lock?.locked) return []
       const rows = await tx.$queryRaw<OutboxRow[]>`
         SELECT seq, topic, payload FROM outbox_event WHERE published_at IS NULL ORDER BY seq LIMIT ${this.batchSize}`
-      if (rows.length === 0) return 0
-      for (const run of consecutiveByTopic(rows)) {
+      if (rows.length === 0) return []
+      const runs = consecutiveByTopic(rows)
+      for (const run of runs) {
         await this.publisher.publish(run.topic, run.events)
       }
       const seqs = rows.map((r) => r.seq)
       await tx.$executeRaw`UPDATE outbox_event SET published_at = now() WHERE seq = ANY(${seqs})`
-      return rows.length
+      return runs
     })
+    for (const run of runs) metrics.outboxPublished.inc({ topic: run.topic }, run.events.length)
+    return runs.reduce((sum, run) => sum + run.events.length, 0)
   }
 
   start(): void {
