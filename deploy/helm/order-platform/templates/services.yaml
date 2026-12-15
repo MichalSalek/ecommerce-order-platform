@@ -177,6 +177,14 @@ spec:
               cnpg.io/cluster: {{ $name }}-db
       ports:
         - port: 5432
+{{- if $svc.redis }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - port: 6379
+{{- end }}
 {{- if $.Values.otel.endpoint }}
     - to:
         - namespaceSelector:

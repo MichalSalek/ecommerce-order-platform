@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { INestApplication } from '@nestjs/common'
+import postgres from 'pg'
 import { createKafka } from '@eop/messaging'
 import { startTracing } from '@eop/telemetry'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace'
@@ -10,7 +11,15 @@ import { createApp as createOrders } from '../apps/orders/src/main.js'
 import { loadConfig as ordersConfig } from '../apps/orders/src/config.js'
 import { createApp as createPayments } from '../apps/payments/src/main.js'
 import { loadConfig as paymentsConfig } from '../apps/payments/src/config.js'
-import { eventually, startKafka, startPostgres, type TestKafka, type TestPostgres } from './support/containers.js'
+import {
+  eventually,
+  startKafka,
+  startPostgres,
+  startRedis,
+  type TestKafka,
+  type TestPostgres,
+  type TestRedis,
+} from './support/containers.js'
 
 const ORDER_TIMEOUT_MS = 6_000
 
@@ -21,17 +30,24 @@ const stopTracing = startTracing('saga-test', [new SimpleSpanProcessor({ exporte
 describe('order saga across three services', () => {
   let pg: TestPostgres
   let kafka: TestKafka
+  let redis: TestRedis
   const apps: INestApplication[] = []
   let orders = ''
   let inventory = ''
   let payments = ''
 
   beforeAll(async () => {
-    ;[pg, kafka] = await Promise.all([startPostgres(), startKafka()])
+    ;[pg, kafka, redis] = await Promise.all([startPostgres(), startKafka(), startRedis()])
     const KAFKA_BROKERS = kafka.brokers.join(',')
     const started = await Promise.all([
       createOrders(
-        ordersConfig({ DATABASE_URL: pg.url('orders'), KAFKA_BROKERS, ORDER_TIMEOUT_MS: String(ORDER_TIMEOUT_MS) }),
+        ordersConfig({
+          DATABASE_URL: pg.url('orders'),
+          KAFKA_BROKERS,
+          ORDER_TIMEOUT_MS: String(ORDER_TIMEOUT_MS),
+          REDIS_URL: redis.url,
+          REDIS_PASSWORD: redis.password,
+        }),
       ),
       createInventory(inventoryConfig({ DATABASE_URL: pg.url('inventory'), KAFKA_BROKERS })),
       createPayments(
@@ -55,7 +71,7 @@ describe('order saga across three services', () => {
   afterAll(async () => {
     for (const app of apps) await app.close()
     await stopTracing()
-    await Promise.all([pg?.container.stop(), kafka?.container.stop()])
+    await Promise.all([pg?.container.stop(), kafka?.container.stop(), redis?.container.stop()])
   })
 
   const place = async (customerId: string, items: { sku: string; quantity: number }[], key = randomUUID()) => {
@@ -216,6 +232,82 @@ describe('order saga across three services', () => {
       30_000,
     )
     expect((await order(body.id)).status).toBe('CANCELLED')
+  })
+
+  const openSale = (sku: string, units: number) =>
+    fetch(`${orders}/flash-sales/${sku}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ units }),
+    }).then((r) => r.json() as Promise<{ remaining: number }>)
+  const sale = (sku: string) =>
+    fetch(`${orders}/flash-sales/${sku}`).then((r) => r.json() as Promise<{ remaining: number }>)
+  const placeRaw = (customerId: string, sku: string, key = randomUUID()) =>
+    fetch(`${orders}/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key },
+      body: JSON.stringify({ customerId, items: [{ sku, quantity: 1 }] }),
+    }).then(async (r) => ({ status: r.status, body: (await r.json()) as { id?: string; code?: string } }))
+  const ordersOf = async (sku: string) => {
+    const db = new postgres.Client({ connectionString: pg.url('orders') })
+    await db.connect()
+    try {
+      const { rows } = await db.query<{ n: string }>('SELECT count(*) AS n FROM order_item WHERE sku = $1', [sku])
+      return Number(rows[0]!.n)
+    } finally {
+      await db.end()
+    }
+  }
+  it('sells exactly the units of a flash sale to 500 concurrent buyers and writes no order for the rest', async () => {
+    await setStock('brass-lamp', 1000)
+    await openSale('brass-lamp', 100)
+    const results = await Promise.all(Array.from({ length: 500 }, (_, n) => placeRaw(`crowd-${n}`, 'brass-lamp')))
+    const accepted = results.filter((r) => r.status === 201)
+    const refused = results.filter((r) => r.status === 409)
+    expect(accepted).toHaveLength(100)
+    expect(refused).toHaveLength(400)
+    expect(refused.every((r) => r.body.code === 'sold_out')).toBe(true)
+    expect(await ordersOf('brass-lamp')).toBe(100)
+    expect((await sale('brass-lamp')).remaining).toBe(0)
+  })
+
+  it('gives the unit back when the card is declined, and only once', async () => {
+    await setStock('lantern-lamp', 10)
+    await openSale('lantern-lamp', 1)
+    const declined = await placeRaw('declined-card', 'lantern-lamp')
+    expect(declined.status).toBe(201)
+    expect((await placeRaw('too-late', 'lantern-lamp')).body.code).toBe('sold_out')
+    expect(await settled(declined.body.id!)).toMatchObject({ status: 'CANCELLED' })
+    await eventually(
+      () => sale('lantern-lamp'),
+      (s) => s.remaining === 1,
+    )
+    const next = await placeRaw('next-buyer', 'lantern-lamp')
+    expect(next.status).toBe(201)
+    expect(await settled(next.body.id!)).toMatchObject({ status: 'CONFIRMED' })
+    expect((await sale('lantern-lamp')).remaining).toBe(0)
+  })
+
+  it('answers a retried request with its order even after the sale sold out, without taking a second unit', async () => {
+    await setStock('linen-cushion', 10)
+    await openSale('linen-cushion', 1)
+    const key = randomUUID()
+    const first = await placeRaw('cust-retry-sale', 'linen-cushion', key)
+    expect(first.status).toBe(201)
+    const again = await placeRaw('cust-retry-sale', 'linen-cushion', key)
+    expect(again).toMatchObject({ status: 200, body: { id: first.body.id } })
+    expect(await ordersOf('linen-cushion')).toBe(1)
+  })
+
+  // Last in the file: Redis stays down.
+  it('still never sells more than the sale has when Redis is down', async () => {
+    await redis.container.stop()
+    await setStock('dinner-plates', 100)
+    await openSale('dinner-plates', 5)
+    const results = await Promise.all(Array.from({ length: 30 }, (_, n) => placeRaw(`no-redis-${n}`, 'dinner-plates')))
+    expect(results.filter((r) => r.status === 201)).toHaveLength(5)
+    expect(results.filter((r) => r.status === 409)).toHaveLength(25)
+    expect(await ordersOf('dinner-plates')).toBe(5)
   })
 })
 

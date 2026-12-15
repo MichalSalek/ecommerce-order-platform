@@ -29,10 +29,12 @@ expect "$orders" kafka-kafka-bootstrap 9092 open
 expect "$orders" payments-db-rw 5432 blocked
 expect "$orders" inventory-db-rw 5432 blocked
 expect "$orders" payments 3003 blocked
+expect "$orders" redis 6379 open
 expect isolation-probe kafka-kafka-bootstrap 9092 open
 expect isolation-probe orders-db-rw 5432 blocked
 expect isolation-probe payments-db-rw 5432 blocked
 expect isolation-probe payments 3003 blocked
+expect isolation-probe redis 6379 blocked
 # Runs a Kafka producer in a pod: as the pod's own Kafka user when it has one, else without a login.
 # want is a regular expression: a client without a login either gets its connection closed
 # (ERR__TRANSPORT) or no answer before the timeout, depending on when the broker cuts it off.

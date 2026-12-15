@@ -2,7 +2,7 @@
 
 [English](README.md) | **Polski**
 
-> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Trzeci trwa: śledzenie, metryki, alerty i dashboardy już działają, zostały jeszcze limit sztuk w wyprzedaży i testy obciążeniowe. Czwarty etap to API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
+> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Trzeci trwa: śledzenie, metryki, alerty i dashboardy już działają, zostały jeszcze testy obciążeniowe. Czwarty etap to API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
 
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
@@ -92,6 +92,7 @@ flowchart LR
       gw --> i[inventory x2..5]
       gw --> p[payments x2..5]
       o --> odb[(orders-db)]
+      o --> redis[(Redis<br/>flaga „wyprzedane”)]
       i --> idb[(inventory-db)]
       p --> pdb[(payments-db)]
       o & i & p <--> k{{Kafka<br/>KafkaTopic}}
@@ -134,7 +135,15 @@ NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www
 
 **Jak jest tutaj:** rezerwacja to jedno warunkowe polecenie na pozycję, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL blokuje wiersz i ponownie sprawdza warunek na zatwierdzonej wartości, więc zmniejszenie stanu albo się udaje przy wystarczającym zapasie, albo nie dzieje się wcale. Wszystkie pozycje zamówienia są rezerwowane w jednej transakcji i blokowane w kolejności SKU, więc dwa zamówienia z tymi samymi produktami nie zakleszczą się nawzajem. Test wysyła 100 dwupozycyjnych zamówień, które podają te same produkty w odwrotnej kolejności. Ostatnią linią obrony jest ograniczenie `CHECK (available >= 0)`.
 
-**Co to daje:** w [teście współbieżności](test/inventory-concurrency.int-spec.ts) 200 zamówień walczy o 10 sztuk. Dokładnie 10 zostaje zarezerwowanych, 190 odrzuconych, a stan kończy się na 0. Przy dużym ruchu ten jeden wiersz staje się wąskim gardłem. W etapie z testami obciążeniowymi zmierzę to i postawię przed nim bramkę w Redisie.
+**Co to daje:** w [teście współbieżności](test/inventory-concurrency.int-spec.ts) 200 zamówień walczy o 10 sztuk. Dokładnie 10 zostaje zarezerwowanych, 190 odrzuconych, a stan magazynu spada do zera. Przy dużym ruchu ten jeden wiersz staje się wąskim gardłem. Zmierzą to testy obciążeniowe.
+
+### Limit sztuk w wyprzedaży
+
+**Jak to zwykle wygląda:** licznik sztuk w Redisie, zmniejszany przez `DECR`, zanim zamówienie zostanie zapisane. To szybkie, ale licznik i zamówienia są w dwóch różnych systemach. Awaria między zmniejszeniem licznika a zapisem sprawia, że sztuka przepada, a ponowione żądanie zabiera drugą. Gdy sztuka wróci do licznika dwa razy albo licznik zostanie ustawiony od nowa w złym momencie, da się sprzedać więcej, niż obejmowała wyprzedaż.
+
+**Jak jest tutaj:** limit to wiersz w bazie zamówień ([`FlashSales`](apps/orders/src/flash-sales.ts)). Transakcja, która zapisuje zamówienie, odejmuje sztuki od limitu jednym warunkowym poleceniem (tak samo jak przy stanie magazynu) i zapamiętuje, ile sztuk przypadło na to zamówienie. To polecenie idzie na samym końcu transakcji, więc wiersz wyprzedaży jest zablokowany tylko przez krótką chwilę przed jej zatwierdzeniem. Kto przyjdzie po wyczerpaniu limitu, dostaje 409 z `code: sold_out` i żadne zamówienie nie powstaje, więc tłum w ogóle nie dociera do usługi magazynowej. Sztuki wracają do limitu w transakcji, która obsługuje odpowiedź magazynu, że towar ostatecznie się nie sprzedał (rezerwację odrzucono albo zwolniono po anulowaniu zamówienia). Wpis z liczbą sztuk tego zamówienia zostaje wtedy oznaczony jako zwrócony, więc sztuki wracają do limitu dokładnie raz. Redis trzyma tylko ważny przez sekundę znacznik, że wyprzedaż się skończyła ([`sold-out-hint.ts`](apps/orders/src/sold-out-hint.ts)), dzięki czemu spóźnieni kupujący dostają odmowę bez otwierania transakcji w bazie. Gdy Redis nie działa, zamówienia trafiają prosto do bazy: wynik jest ten sam, tylko odmowy przychodzą wolniej.
+
+**Co to daje:** w [teście sagi](test/saga.int-spec.ts) 500 kupujących walczy o 100 sztuk z wyprzedaży. Powstaje dokładnie 100 zamówień, a 400 osób dostaje odmowę `sold_out`. Po odrzuceniu karty sztuka wraca do limitu dokładnie raz, ponowione żądanie dostaje w odpowiedzi to samo zamówienie i nie zabiera drugiej sztuki, a przy zatrzymanym Redisie 30 kupujących nadal kupuje łącznie dokładnie 5 sztuk z wyprzedaży. W demo 30 kupujących próbuje kupić 5 sztuk z wyprzedaży.
 
 ### Decyzja o losie zamówienia
 
@@ -218,7 +227,7 @@ Każda usługa udostępnia metryki Prometheusa pod `GET /metrics` ([`metrics.ts`
 
 **Jak zwykle bywa:** każdy pod w klastrze może otworzyć połączenie z każdą bazą.
 
-**Jak jest tutaj:** polityki NetworkPolicy ([usługi](deploy/helm/order-platform/templates/services.yaml), [bazy](deploy/helm/data/templates/postgres.yaml)) pozwalają bramie łączyć się z usługami, każdej usłudze tylko z własną bazą i z Kafką, a każdej bazie przyjmować połączenia tylko od swojej usługi, swoich replik i operatora. Z `networkPolicyPeers` ustawionych na listenerze Kafki Strimzi tworzy osobną politykę NetworkPolicy. Usługi w ogóle nie wywołują się nawzajem, więc ruch między nimi jest zablokowany. Kafka sprawdza też, kto się łączy: każda usługa loguje się przez SCRAM-SHA-512 jako własny `KafkaUser`. Jego ACL pozwalają pisać tylko do własnego topiku i do topików dead-letter tych topików, które czyta, czytać tylko topiki, które konsumuje, i używać tylko własnej grupy konsumentów ([`users.yaml`](deploy/helm/data/templates/users.yaml)). Operator Strimzi generuje hasła i zapisuje je w Secretach, z których czytają je pody. Superużytkownik `ops` służy skryptowi [`kafka-cli.sh`](scripts/kafka-cli.sh), który uruchamia narzędzia Kafki w podzie brokera, na przykład `scripts/kafka-cli.sh kafka-consumer-groups.sh --describe --group payments`.
+**Jak jest tutaj:** polityki NetworkPolicy ([usługi](deploy/helm/order-platform/templates/services.yaml), [bazy](deploy/helm/data/templates/postgres.yaml)) pozwalają bramie łączyć się z usługami, każdej usłudze tylko z własną bazą i z Kafką, a każdej bazie przyjmować połączenia tylko od swojej usługi, swoich replik i operatora. Z `networkPolicyPeers` ustawionych na listenerze Kafki Strimzi tworzy osobną politykę NetworkPolicy. Redis przyjmuje połączenia tylko od usługi zamówień, z hasłem generowanym i zapisywanym w Secrecie ([`redis.yaml`](deploy/helm/data/templates/redis.yaml)). Usługi w ogóle nie wywołują się nawzajem, więc ruch między nimi jest zablokowany. Kafka sprawdza też, kto się łączy: każda usługa loguje się przez SCRAM-SHA-512 jako własny `KafkaUser`. Jego ACL pozwalają pisać tylko do własnego topiku i do topików dead-letter tych topików, które czyta, czytać tylko topiki, które konsumuje, i używać tylko własnej grupy konsumentów ([`users.yaml`](deploy/helm/data/templates/users.yaml)). Operator Strimzi generuje hasła i zapisuje je w Secretach, z których czytają je pody. Z superużytkownika `ops` korzysta skrypt [`kafka-cli.sh`](scripts/kafka-cli.sh), który uruchamia narzędzia Kafki w podzie brokera, na przykład `scripts/kafka-cli.sh kafka-consumer-groups.sh --describe --group payments`.
 
 **Co to daje:** nawet luka albo wyciek hasła w usłudze zamówień nie daje dostępu do danych płatności. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) sprawdza w CI obie strony: z poda zamówień, który ma własne reguły ruchu wychodzącego, i z gołego poda platformy bez reguł ruchu wychodzącego, którego bazy i usługi i tak nie wpuszczają. Próbuje też pisać do topiku płatności jako usługa magazynu, na co Kafka nie pozwala, i bez logowania: wtedy Kafka zrywa połączenie albo nie odpowiada.
 
@@ -236,6 +245,7 @@ Usługi stoją za [Envoy Gateway](https://gateway.envoyproxy.io/) skonfigurowany
 | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Czy saga podejmuje dobrą decyzję dla każdego stanu i wejścia?                                 | [Testy jednostkowe `decide`](apps/orders/src/saga.spec.ts)                                                                                                |
 | Czy dwóch kupujących może wziąć tę samą ostatnią sztukę?                                      | [200 równoległych rezerwacji na prawdziwym PostgreSQL](test/inventory-concurrency.int-spec.ts)                                                            |
+| Czy da się sprzedać więcej, niż wynosi limit wyprzedaży?                                      | [500 kupujących na 100 sztuk, odrzucona karta, ponowione żądanie i zatrzymany Redis](test/saga.int-spec.ts)                                               |
 | Czy dwie instancje relay publikują w złej kolejności?                                         | [Dwa relaye czytające jedną bazę](test/outbox-and-dead-letters.int-spec.ts)                                                                               |
 | Czy po awarii zdarzenie ginie albo jego efekt powtarza się dwa razy?                          | [Relay zabity między publikacją a commitem, potem inbox](test/outbox-and-dead-letters.int-spec.ts)                                                        |
 | Czy zatruta wiadomość zatrzymuje konsumenta?                                                  | [Test dead-letter z zawodzącym handlerem i niepoprawnym JSON-em](test/outbox-and-dead-letters.int-spec.ts)                                                |
@@ -282,7 +292,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 ## Dalej
 
-Następne będą limit sztuk w wyprzedaży i testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
+Następne będą testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
 
 ## Licencja
 

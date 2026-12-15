@@ -26,6 +26,15 @@ services:
       interval: 3s
       retries: 20
 
+  # Holds only the short sold-out hint of flash sales; nothing is lost when it restarts.
+  redis:
+    image: redis:8.8.6-alpine
+    command: [redis-server, --save, '', --appendonly, 'no', --maxmemory, 64mb, --maxmemory-policy, noeviction]
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 3s
+      retries: 20
+
   postgres:
     image: postgres:17.12
     environment:
@@ -78,9 +87,12 @@ services:
         condition: service_completed_successfully
       kafka:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
       KAFKA_BROKERS: kafka:9092
+      REDIS_URL: redis://redis:6379
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
       ORDER_TIMEOUT_MS: ${ORDER_TIMEOUT_MS:-5000}
     ports: ['127.0.0.1:${ORDERS_PORT:-3001}:3001']

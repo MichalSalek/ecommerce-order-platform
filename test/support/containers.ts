@@ -77,6 +77,22 @@ export async function startKafka(): Promise<TestKafka> {
   return { container, brokers: [`localhost:${port}`] }
 }
 
+export interface TestRedis {
+  container: StartedTestContainer
+  url: string
+  password: string
+}
+
+export async function startRedis(): Promise<TestRedis> {
+  const password = 'test-password'
+  const container = await new GenericContainer('redis:8.8.6-alpine')
+    .withExposedPorts(6379)
+    .withCommand(['redis-server', '--requirepass', password, '--save', '', '--appendonly', 'no'])
+    .withWaitStrategy(Wait.forLogMessage(/Ready to accept connections/))
+    .start()
+  return { container, url: `redis://${container.getHost()}:${container.getMappedPort(6379)}`, password }
+}
+
 export async function eventually<T>(
   probe: () => Promise<T>,
   done: (value: T) => boolean,

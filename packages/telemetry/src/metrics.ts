@@ -76,6 +76,17 @@ export const metrics = {
     labelNames: ['status'] as const,
     registers,
   }),
+  saleSoldOut: new Counter({
+    name: 'eop_flash_sale_sold_out_total',
+    help: 'Orders refused because a flash sale had no units left, by where it was seen: hint or database',
+    labelNames: ['source'] as const,
+    registers,
+  }),
+  soldOutHintErrors: new Counter({
+    name: 'eop_sold_out_hint_errors_total',
+    help: 'Calls to the Redis sold-out hint that failed; the order then goes to the database',
+    registers,
+  }),
   paymentsOldest: new Gauge({
     name: 'eop_payments_oldest_pending_seconds',
     help: 'Age of the oldest payment waiting for a provider call, 0 when there is none',

@@ -1,4 +1,4 @@
-// Walks the running stack (Docker Compose or the kind cluster) through the saga's outcomes and a small flash sale.
+// Walks the running stack (Docker Compose or the kind cluster) through the saga's outcomes and two small flash sales.
 // Exits with 1 when an outcome differs from the expected one, so CI can run it as an end-to-end check.
 import { randomUUID } from 'node:crypto'
 
@@ -126,5 +126,34 @@ report(
   `CONFIRMED ${UNITS}, REJECTED ${BUYERS - UNITS}, left 0`,
 )
 console.log(`      all ${BUYERS} flash-sale orders settled in ${Date.now() - started} ms on this machine`)
+
+// The same rush with a sales limit: the orders service refuses buyers past the limit itself, so
+// they get 409 at once and no order, instead of an order that inventory rejects later.
+const LIMITED = 30
+const LIMIT = 5
+await setStock('brass-lamp', LIMIT)
+const opened = await fetch(`${ORDERS}/flash-sales/brass-lamp`, {
+  method: 'PUT',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ units: LIMIT }),
+})
+if (!opened.ok) throw new Error(`PUT /flash-sales/brass-lamp: ${opened.status}`)
+const limited = await Promise.all(
+  Array.from({ length: LIMITED }, async (_, i) => {
+    const response = await fetch(`${ORDERS}/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': randomUUID() },
+      body: JSON.stringify({ customerId: `limited-buyer-${i}`, items: [{ sku: 'brass-lamp', quantity: 1 }] }),
+    })
+    const body = (await response.json()) as Order & { code?: string }
+    return response.status === 201 ? (await settled(body.id)).status : `${response.status} ${body.code}`
+  }),
+)
+const tally = (value: string) => limited.filter((r) => r === value).length
+report(
+  `sales limit: ${LIMITED} buyers, ${LIMIT} units`,
+  `CONFIRMED ${tally('CONFIRMED')}, refused ${tally('409 sold_out')}, left ${await stock('brass-lamp')}`,
+  `CONFIRMED ${LIMIT}, refused ${LIMITED - LIMIT}, left 0`,
+)
 
 if (failures > 0) process.exit(1)

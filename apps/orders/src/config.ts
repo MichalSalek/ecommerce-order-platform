@@ -10,6 +10,9 @@ const schema = z.object({
   KAFKA_PASSWORD: z.string().min(1).optional(),
   // How long an order may wait for stock and payment before the saga cancels it.
   ORDER_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+  // Redis for the sold-out hint of flash sales; without it every order goes to the database.
+  REDIS_URL: z.string().min(1).optional(),
+  REDIS_PASSWORD: z.string().min(1).optional(),
 })
 
 export type OrdersConfig = z.infer<typeof schema> & { brokers: string[]; kafkaLogin?: KafkaLogin }

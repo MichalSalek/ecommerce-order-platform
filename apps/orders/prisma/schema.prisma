@@ -38,6 +38,7 @@ model Order {
   createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime    @default(now()) @map("updated_at") @db.Timestamptz(3)
   items          OrderItem[]
+  saleClaims     SaleClaim[]
 
   @@unique([customerId, idempotencyKey])
   @@index([status, expiresAt])
@@ -53,6 +54,29 @@ model OrderItem {
 
   @@id([orderId, sku])
   @@map("order_item")
+}
+
+// A flash sale: orders may take at most `units` of the SKU; `remaining` is what is left. Taken in
+// the order's transaction, returned when inventory rejects or releases the order's stock.
+model SaleQuota {
+  sku       String   @id
+  units     Int
+  remaining Int
+  open      Boolean  @default(true)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@map("sale_quota")
+}
+
+model SaleClaim {
+  orderId    String    @map("order_id") @db.Uuid
+  sku        String
+  quantity   Int
+  returnedAt DateTime? @map("returned_at") @db.Timestamptz(3)
+  order      Order     @relation(fields: [orderId], references: [id])
+
+  @@id([orderId, sku])
+  @@map("sale_claim")
 }
 
 // Written in the same transaction as the business change; the relay publishes it to Kafka.

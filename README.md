@@ -2,7 +2,7 @@
 
 **English** | [Polski](README.pl.md)
 
-> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). The third is under way: tracing, metrics, alerts and dashboards are in, a sales limit for the flash sale and load tests are left. The fourth brings a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
+> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). The third is under way: tracing, metrics, alerts and dashboards are in, load tests are left. The fourth brings a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
 
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
@@ -113,6 +113,7 @@ flowchart LR
       gw --> i[inventory x2..5]
       gw --> p[payments x2..5]
       o --> odb[(orders-db)]
+      o --> redis[(Redis<br/>sold-out hint)]
       i --> idb[(inventory-db)]
       p --> pdb[(payments-db)]
       o & i & p <--> k{{Kafka<br/>KafkaTopics}}
@@ -155,7 +156,15 @@ NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmj
 
 **What happens here:** a reservation is one conditional statement per line, `UPDATE stock SET available = available - $q WHERE sku = $sku AND available >= $q` ([`Reservations.reserve`](apps/inventory/src/reservations.ts)). PostgreSQL locks the row and re-checks the condition against the committed value, so the decrement either happens on a sufficient stock or not at all. All lines of an order are reserved in one transaction, locked in SKU order so that two orders sharing products cannot deadlock; the test sends 100 two-line orders that list the same products in opposite order. A `CHECK (available >= 0)` constraint is the last line of defence.
 
-**What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the load-testing stage measures that and puts a Redis gate in front of it.
+**What it gives:** in [the concurrency test](test/inventory-concurrency.int-spec.ts) 200 orders race for 10 units: exactly 10 are reserved, 190 rejected, and the stock ends at 0. Under heavy traffic the hot row becomes the bottleneck; the load tests of the next step measure it.
+
+### A sales limit for a flash sale
+
+**What usually happens:** a counter of units in Redis, decremented with `DECR` before the order is written. It is fast, but the counter and the orders live in two systems: a crash between the decrement and the write loses a unit, a retried request takes a second one, a unit given back twice or a counter reset at the wrong moment sells more than the sale had.
+
+**What happens here:** the limit is a row in the orders database ([`FlashSales`](apps/orders/src/flash-sales.ts)). The order's own transaction takes the units with one conditional statement, the same pattern as the stock, and records what the order took; the statement comes last, so the sale's row stays locked only until the commit. A buyer past the limit gets 409 with `code: sold_out` and no order is written at all, so inventory never sees the crowd. The units go back in the transaction that consumes inventory's answer that the stock was not sold (rejected, or reserved and then released after a cancellation), and the claim row is marked, so they go back exactly once. Redis keeps only a one-second note that a sale is sold out ([`sold-out-hint.ts`](apps/orders/src/sold-out-hint.ts)), so late buyers are refused without a transaction; when Redis is down, orders go to the database and the result is the same, only slower.
+
+**What it gives:** in [the saga test](test/saga.int-spec.ts) 500 buyers race for a sale of 100 units: exactly 100 orders are written and 400 refused with `sold_out`. A declined card gives its unit back once, a retried request returns its order without taking a second unit, and with Redis stopped 30 buyers still get exactly the 5 units of the sale. The demo runs a sale of 5 units for 30 buyers.
 
 ### Deciding the order's fate
 
@@ -239,7 +248,7 @@ Each service serves Prometheus metrics on `GET /metrics` ([`metrics.ts`](package
 
 **What usually happens:** every pod in the cluster can open a connection to every database.
 
-**What happens here:** NetworkPolicies ([services](deploy/helm/order-platform/templates/services.yaml), [databases](deploy/helm/data/templates/postgres.yaml)) let the gateway reach the services, each service reach only its own database and Kafka, and each database accept only its own service, its replicas and the operator. Strimzi turns `networkPolicyPeers` on the Kafka listener into a policy of its own. The services do not call each other at all, so no service-to-service traffic is allowed. Kafka also checks who is calling: every service logs in with SCRAM-SHA-512 as its own `KafkaUser`, whose ACLs let it write only its own topic and the dead-letter topics of what it reads, read only the topics it consumes and use only its own consumer group ([`users.yaml`](deploy/helm/data/templates/users.yaml)). The operator generates the passwords into Secrets that the pods read; an `ops` superuser serves [`kafka-cli.sh`](scripts/kafka-cli.sh), which runs the Kafka tools in the broker pod, for example `scripts/kafka-cli.sh kafka-consumer-groups.sh --describe --group payments`.
+**What happens here:** NetworkPolicies ([services](deploy/helm/order-platform/templates/services.yaml), [databases](deploy/helm/data/templates/postgres.yaml)) let the gateway reach the services, each service reach only its own database and Kafka, and each database accept only its own service, its replicas and the operator. Strimzi turns `networkPolicyPeers` on the Kafka listener into a policy of its own. Redis accepts only the orders service, with a password generated into a Secret ([`redis.yaml`](deploy/helm/data/templates/redis.yaml)). The services do not call each other at all, so no service-to-service traffic is allowed. Kafka also checks who is calling: every service logs in with SCRAM-SHA-512 as its own `KafkaUser`, whose ACLs let it write only its own topic and the dead-letter topics of what it reads, read only the topics it consumes and use only its own consumer group ([`users.yaml`](deploy/helm/data/templates/users.yaml)). The operator generates the passwords into Secrets that the pods read; an `ops` superuser serves [`kafka-cli.sh`](scripts/kafka-cli.sh), which runs the Kafka tools in the broker pod, for example `scripts/kafka-cli.sh kafka-consumer-groups.sh --describe --group payments`.
 
 **What it gives:** a bug or a leaked credential in orders cannot read payments. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) checks both sides in CI: from an orders pod (its egress rules) and from a bare pod of the platform with no egress rules, which the databases and the services still turn away. It also tries to write to the payments topic as inventory, which Kafka refuses, and without a login, when Kafka closes the connection or does not answer.
 
@@ -257,6 +266,7 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                                                         |
 | Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)                                |
+| Does a flash sale sell more than its limit?             | [500 buyers for 100 units, a declined card, a retry and Redis stopped](test/saga.int-spec.ts)                                  |
 | Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                                                    |
 | Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)                            |
 | Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts)                           |
@@ -268,7 +278,7 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 | Can one order be followed through all three services?   | [An order sent with a known trace id, then its spans and metrics](test/saga.int-spec.ts)                                       |
 | Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                             |
 | Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml)         |
-| Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                                     |
+| Can one service reach another service's database?       | [Probes from an orders pod and a bare pod, Redis included](scripts/k8s-isolation.sh), in the same pipeline                     |
 | Can one service write to another service's topic?       | [A write to the payments topic as inventory and without a login](scripts/k8s-isolation.sh), in the same pipeline               |
 | Does an alert fire when it should, and only then?       | [promtool unit tests of the rules](deploy/helm/observability/rules/alerts.test.yaml), in CI                                    |
 | Does the cluster collect what the services report?      | [Scrape targets, loaded alerts, dashboards and a trace across the services](scripts/k8s-observability.ts), in the pipeline     |
@@ -303,7 +313,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 ## Next
 
-A sales limit for the flash sale and k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
 
 ## License
 

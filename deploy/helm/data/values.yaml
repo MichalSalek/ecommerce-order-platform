@@ -32,6 +32,16 @@ kafka:
     -Xms: 512m
     -Xmx: 512m
 
+# The services that may connect (the orders service keeps the flash-sale sold-out hint there).
+redis:
+  enabled: true
+  image: redis:8.8.6-alpine
+  maxmemory: 64mb
+  clients: [orders]
+  resources:
+    requests: { cpu: 25m, memory: 32Mi }
+    limits: { memory: 128Mi }
+
 postgres:
   instances: 1
   storage: 1Gi

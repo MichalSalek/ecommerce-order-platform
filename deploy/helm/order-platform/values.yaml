@@ -50,7 +50,9 @@ defaults:
 services:
   orders:
     port: 3001
-    paths: [/orders, /products]
+    paths: [/orders, /products, /flash-sales]
+    # Connects to the Redis of the data chart (Service and Secret "redis").
+    redis: true
     env:
       # Short so that the demo shows the timeout path, but not 5 s as in Compose: every pod added
       # or removed in a rolling update rebalances the consumer groups, which pauses their

@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { ConflictException, Inject, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common'
 import { createEvent, TOPICS } from '@eop/contracts'
 import { appendToOutbox } from '@eop/outbox'
-import { currentTraceparent } from '@eop/telemetry'
+import { currentTraceparent, metrics } from '@eop/telemetry'
 import { CONFIG, type OrdersConfig } from './config.js'
 import { DB, type Db } from './db.js'
+import { FlashSales, SoldOut, soldOutResponse } from './flash-sales.js'
 import { Prisma } from './generated/prisma/client.js'
+import { SOLD_OUT_HINT, type SoldOutHint } from './sold-out-hint.js'
 
 const MAX_QUANTITY = 10
 
@@ -30,6 +32,8 @@ export class OrdersService {
   constructor(
     @Inject(DB) private readonly db: Db,
     @Inject(CONFIG) private readonly config: OrdersConfig,
+    private readonly sales: FlashSales,
+    @Inject(SOLD_OUT_HINT) private readonly hint: SoldOutHint,
   ) {}
 
   // The Idempotency-Key makes a retried POST safe: the same key with the same body returns the
@@ -50,6 +54,11 @@ export class OrdersService {
     if (unknown) throw new UnprocessableEntityException(`unknown sku ${unknown.sku}`)
     const lines = items.map((i) => ({ ...i, unitPriceCents: prices.get(i.sku) ?? 0 }))
     const totalCents = lines.reduce((sum, l) => sum + l.quantity * l.unitPriceCents, 0)
+    const onSale = await this.sales.openSkus(items.map((i) => i.sku))
+    if (await this.hint.anySoldOut(onSale)) {
+      metrics.saleSoldOut.inc({ source: 'hint' })
+      throw soldOutResponse(onSale.join(', '))
+    }
     const id = randomUUID()
 
     try {
@@ -74,8 +83,18 @@ export class OrdersService {
           totalCents,
         })
         await appendToOutbox(tx, TOPICS.orders, [event])
+        await this.sales.take(
+          tx,
+          id,
+          items.filter((i) => onSale.includes(i.sku)),
+        )
       })
     } catch (error) {
+      if (error instanceof SoldOut) {
+        metrics.saleSoldOut.inc({ source: 'database' })
+        await this.hint.mark(error.sku)
+        throw soldOutResponse(error.sku)
+      }
       // Two identical requests raced past the lookup above; the unique index let one through.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const winner = await this.findByKey(request.customerId, key)
@@ -101,7 +120,11 @@ export class OrdersService {
 
   private sameRequest(order: NonNullable<Awaited<ReturnType<OrdersService['findByKey']>>>, requestHash: string) {
     if (order.requestHash !== requestHash) {
-      throw new ConflictException('Idempotency-Key was already used with a different request')
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'idempotency_conflict',
+        message: 'Idempotency-Key was already used with a different request',
+      })
     }
     return toView(order)
   }

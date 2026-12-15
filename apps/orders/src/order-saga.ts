@@ -4,7 +4,9 @@ import { claimInbox, type SqlClient } from '@eop/messaging'
 import { appendToOutbox } from '@eop/outbox'
 import { contextOf, inSpan, metrics } from '@eop/telemetry'
 import { DB, type Db, inTransaction } from './db.js'
+import { FlashSales } from './flash-sales.js'
 import { decide, type OrderStatus, type SagaInput } from './saga.js'
+import { SOLD_OUT_HINT, type SoldOutHint } from './sold-out-hint.js'
 
 export const SAGA_CONSUMER = 'orders-saga'
 
@@ -16,16 +18,26 @@ interface Applied {
 
 @Injectable()
 export class OrderSaga {
-  constructor(@Inject(DB) private readonly db: Db) {}
+  constructor(
+    @Inject(DB) private readonly db: Db,
+    private readonly sales: FlashSales,
+    @Inject(SOLD_OUT_HINT) private readonly hint: SoldOutHint,
+  ) {}
 
   async handle(event: AnyEnvelope): Promise<void> {
     const input = inputOf(event)
-    if (!input) return
-    const applied = await inTransaction(this.db)(async (tx) => {
+    // Stock that was not sold gives its flash-sale units back: rejected by inventory, or reserved
+    // and then released after a cancellation. Each order gets exactly one of the two.
+    const unsold = event.name === 'InventoryRejected@1' || event.name === 'InventoryReleased@1'
+    if (!input && !unsold) return
+    const result = await inTransaction(this.db)(async (tx) => {
       if (!(await claimInbox(tx, SAGA_CONSUMER, event.id))) return null
-      return this.apply(tx, event.payload.orderId, input)
+      const returned = unsold ? await this.sales.giveBack(tx, event.payload.orderId) : []
+      const applied = input ? await this.apply(tx, event.payload.orderId, input) : null
+      return { applied, returned }
     })
-    if (applied) countFinished(applied)
+    if (result?.applied) countFinished(result.applied)
+    if (result?.returned.length) await this.hint.clear(result.returned)
   }
 
   // The row lock serialises the consumer and the timeout job on one order: whichever comes first

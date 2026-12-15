@@ -25,6 +25,15 @@ helm.sh/chart: {{ .root.Chart.Name }}-{{ .root.Chart.Version }}
       key: password
 - name: PORT
   value: {{ .svc.port | quote }}
+{{- if .svc.redis }}
+- name: REDIS_URL
+  value: redis://redis:6379
+- name: REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: redis
+      key: password
+{{- end }}
 {{- with .root.Values.otel.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ . | quote }}
