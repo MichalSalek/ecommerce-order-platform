@@ -1,0 +1,59 @@
+# Prometheus (kube-prometheus-stack) picks these up in any namespace.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: order-platform
+  labels: {{- include "obs.labels" (dict "root" $ "name" "order-platform") | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames: [{{ .Values.platformNamespace }}]
+  selector:
+    matchLabels:
+      app.kubernetes.io/part-of: order-platform
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.scrapeInterval }}
+---
+# Consumer group lag from the Kafka cluster's extra metrics pod (data chart, kafka.extraMetrics).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: kafka-extra-metrics
+  labels: {{- include "obs.labels" (dict "root" $ "name" "kafka-extra-metrics") | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames: [{{ .Values.platformNamespace }}]
+  selector:
+    matchLabels:
+      strimzi.io/cluster: {{ .Values.kafkaCluster }}
+      strimzi.io/name: {{ .Values.kafkaCluster }}-extra-metrics
+  podMetricsEndpoints:
+    - port: tcp-prometheus
+      interval: {{ .Values.scrapeInterval }}
+---
+# The Envoy proxies of the gateway: requests and status codes as clients see them.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: envoy-proxy
+  labels: {{- include "obs.labels" (dict "root" $ "name" "envoy-proxy") | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames: [envoy-gateway-system]
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/managed-by: envoy-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      interval: {{ .Values.scrapeInterval }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: order-platform
+  labels: {{- include "obs.labels" (dict "root" $ "name" "order-platform") | nindent 4 }}
+spec:
+{{ .Files.Get "rules/alerts.yaml" | indent 2 }}

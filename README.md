@@ -2,7 +2,7 @@
 
 **English** | [Polski](README.pl.md)
 
-> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). Tracing, metrics and load tests come next, then a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
+> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). The third is under way: tracing, metrics, alerts and dashboards are in, a sales limit for the flash sale and load tests are left. The fourth brings a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
 
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
@@ -96,12 +96,14 @@ A customer id starting with `declined` gets a declined card, and one starting wi
 Requirements: Docker with Compose (it builds the images), Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl and Terraform 1.14 or newer.
 
 ```bash
-npm run k8s:up      # builds the images, then terraform apply: cluster, operators, data, services
+npm run k8s:up      # builds the images, then terraform apply: cluster, operators, data, services, observability
 npm run k8s:demo    # the same demo, through the gateway on http://localhost:8088
 npm run k8s:down    # terraform destroy
 ```
 
-One `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) creates a kind cluster with a control plane and two workers, installs the operators with Helm, then two charts of this repository: [`data`](deploy/helm/data) (Kafka and the databases) and [`order-platform`](deploy/helm/order-platform) (migrations, services, gateway). It takes about four minutes on my machine. CI runs the same code on every push to `main` that changes the code, the charts or the scripts ([`k8s.yml`](.github/workflows/k8s.yml)).
+The same gateway serves the observability tools by host name: Grafana on `http://grafana.localhost:8088` (the two dashboards of the platform are open without logging in), Jaeger on `http://jaeger.localhost:8088` and Prometheus on `http://prometheus.localhost:8088` (firing alerts under `/alerts`). Browsers and curl resolve `*.localhost` to this machine. `npm run k8s:up -- -var observability=false` leaves them out.
+
+One `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) creates a kind cluster with a control plane and two workers, installs the operators with Helm, kube-prometheus-stack (Prometheus and Grafana), then three charts of this repository: [`data`](deploy/helm/data) (Kafka and the databases), [`observability`](deploy/helm/observability) (trace collector, Jaeger, scrape targets, alerts, dashboards) and [`order-platform`](deploy/helm/order-platform) (migrations, services, gateway). It takes about four minutes on my machine. CI runs the same code on every push to `main` that changes the code, the charts or the scripts ([`k8s.yml`](.github/workflows/k8s.yml)).
 
 ```mermaid
 flowchart LR
@@ -117,6 +119,12 @@ flowchart LR
     end
     strimzi[Strimzi operator] -.manages.-> k
     cnpg[CloudNativePG operator] -.manages.-> odb & idb & pdb
+    subgraph observability and monitoring namespaces
+      col[OpenTelemetry collector] --> jaeger[Jaeger]
+      prom[Prometheus<br/>alerts] --> grafana[Grafana]
+    end
+    o & i & p -.traces.-> col
+    prom -.scrapes.-> o & i & p
 ```
 
 `export KUBECONFIG=deploy/terraform/kind/kubeconfig` gives kubectl access, for example `kubectl -n shop get pods,hpa,pdb` or `kubectl -n shop logs -l app.kubernetes.io/name=orders -f`.
@@ -195,7 +203,15 @@ The services use [`@confluentinc/kafka-javascript`](https://github.com/confluent
 
 ### What the services measure
 
-Each service serves Prometheus metrics on `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)): request duration by route template (never by raw URL, which would make one series per order), message attempts by event and outcome (handled, retried, dead-lettered) with their duration, duplicates the inbox skipped, published events, the outbox backlog and the age of its oldest event, orders by final state with the saga's duration, provider calls by outcome, and payments waiting for a provider call. The backlog numbers come from a query every five seconds, so every pod of a service reports the same value for its database. Prometheus, Grafana and the alerts on top of these come next.
+Each service serves Prometheus metrics on `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)): request duration by route template (never by raw URL, which would make one series per order), message attempts by event and outcome (handled, retried, dead-lettered) with their duration, duplicates the inbox skipped, published events, the outbox backlog and the age of its oldest event, orders by final state with the saga's duration, provider calls by outcome, and payments waiting for a provider call. The backlog numbers come from a query every five seconds, so every pod of a service reports the same value for its database.
+
+### Watching it on the cluster
+
+**What usually happens:** a dashboard full of CPU and memory graphs, and alerts on them. A busy pod is not a problem for a customer, and a consumer that died reports nothing at all, so its own lag metric goes quiet exactly when it matters.
+
+**What happens here:** Prometheus reads every pod's `/metrics` every five seconds ([`monitors.yaml`](deploy/helm/observability/templates/monitors.yaml)). Consumer lag comes from the brokers, not from the consumers: Strimzi's extra metrics component reads the committed offsets of the three consumer groups, so the lag of a dead consumer keeps growing. The gateway's Envoy proxies report the status codes clients actually got, including the errors Envoy answers itself. [The alerts](deploy/helm/observability/rules/alerts.yaml) are about symptoms a customer would feel: a consumer group falling behind, a message given up on (dead-lettered), an event waiting in an outbox, a payment waiting for the provider, a share of 5xx at the gateway. Each has [unit tests](deploy/helm/observability/rules/alerts.test.yaml) that `promtool` runs in CI with series that must and must not fire it. Two Grafana dashboards, the order flow and Kafka with the outboxes, are JSON files in the chart. The services send their spans to an OpenTelemetry collector, which passes them to Jaeger; `otel.sampleRatio` in the chart keeps a share of the orders instead of all of them, and a kept order keeps every span in every service, because the decision travels with the trace.
+
+**What it gives:** [the cluster pipeline](scripts/k8s-observability.ts) checks after the demo that Prometheus scrapes every service pod, the lag exporter and the gateway, that the five alerts are loaded and none fires after a quiet run, that Grafana serves both dashboards and that Jaeger holds a trace crossing all three services.
 
 ### Kafka and databases on Kubernetes: operators, not hand-made StatefulSets
 
@@ -254,8 +270,10 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 | Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml)         |
 | Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                                     |
 | Can one service write to another service's topic?       | [A write to the payments topic as inventory and without a login](scripts/k8s-isolation.sh), in the same pipeline               |
+| Does an alert fire when it should, and only then?       | [promtool unit tests of the rules](deploy/helm/observability/rules/alerts.test.yaml), in CI                                    |
+| Does the cluster collect what the services report?      | [Scrape targets, loaded alerts, dashboards and a trace across the services](scripts/k8s-observability.ts), in the pipeline     |
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers and an image scan with Trivy, then pushes the images to GitHub Container Registry: the three services and `migrate`, tagged with the commit, with `main` for the newest build of the branch and with the version for a release, for example `docker pull ghcr.io/michalsalek/ecommerce-order-platform/orders:main`. CodeQL scans the code. A second pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) builds the kind cluster with Terraform and runs the demo, the isolation check, a rolling upgrade and killed pods under load.
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers, chart rendering, the alert rules' unit tests and an image scan with Trivy, then pushes the images to GitHub Container Registry: the three services and `migrate`, tagged with the commit, with `main` for the newest build of the branch and with the version for a release, for example `docker pull ghcr.io/michalsalek/ecommerce-order-platform/orders:main`. CodeQL scans the code. A second pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) builds the kind cluster with Terraform and runs the demo, the observability check, the isolation check, a rolling upgrade and killed pods under load.
 
 ```bash
 npm run build      # Prisma clients and TypeScript
@@ -272,7 +290,8 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 ## Limits
 
 - One Kafka broker everywhere; one PostgreSQL server for the three databases in Compose and one instance per database on kind. The charts accept more (`kafka.replicas`, `postgres.instances`), but broker failover and database switchover are not exercised yet.
-- The autoscaler scales on CPU. For the consumers, lag is the better signal; that needs the metrics of the next stage.
+- The autoscaler scales on CPU. For the consumers, lag is the better signal; Prometheus has it now, but scaling on it needs a metrics adapter (KEDA or prometheus-adapter), which is not installed.
+- Prometheus keeps one day of metrics and Jaeger keeps traces in memory until its pod restarts. No alert is sent anywhere: they are read in Prometheus.
 - The consumers use Kafka's classic group protocol: with the default eager assignment, every pod added or removed pauses the group's partitions for a few seconds while it rebalances. That is why orders time out after 10 s on Kubernetes rather than the 5 s of the Compose demo, which cancelled some orders during an upgrade on the cluster. The newer consumer protocol (KIP-848) rebalances without stopping the group; it is not tried yet.
 - Traffic inside the cluster is not encrypted: Kafka clients log in with SCRAM over a plain-text listener, and there is no service mesh. In the Compose stack Kafka has no login at all.
 - The payment provider is a fake. Its idempotency records sit in a table of the payments database, which stands in for the records a real provider keeps on its side.
@@ -284,7 +303,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 ## Next
 
-Prometheus, Grafana and alerts on the cluster, a Redis gate for the flash sale and k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+A sales limit for the flash sale and k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
 
 ## License
 

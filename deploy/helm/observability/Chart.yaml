@@ -1,0 +1,5 @@
+apiVersion: v2
+name: observability
+description: Traces, scrape targets, alerts and dashboards of the order platform. Prometheus and Grafana come from kube-prometheus-stack.
+type: application
+version: 0.1.0

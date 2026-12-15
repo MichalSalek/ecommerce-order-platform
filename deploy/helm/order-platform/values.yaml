@@ -11,6 +11,16 @@ imagePullPolicy: IfNotPresent
 # Name of the Strimzi Kafka cluster from the data chart (kafka.name there).
 kafkaCluster: kafka
 
+# Traces go to this OTLP/HTTP endpoint of an OpenTelemetry collector in otel.namespace; empty
+# sends none. Terraform points it at the collector of the observability chart.
+otel:
+  endpoint: ''
+  namespace: observability
+  # Share of orders whose trace is kept; a load test keeps a sample instead of every order.
+  sampleRatio: '1'
+# Prometheus in this namespace may scrape GET /metrics on the service ports; empty allows none.
+metricsNamespace: monitoring
+
 # Changing this value restarts every pod with a rolling update; CI uses it to exercise an upgrade.
 rollout: '1'
 

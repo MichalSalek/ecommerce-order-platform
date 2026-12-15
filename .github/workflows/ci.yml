@@ -32,6 +32,30 @@ jobs:
         run: |
           if git grep -IlP '[^\x00-\x7F]' -- ':!README.pl.md'; then exit 1; fi
 
+  # Deployment files that the kind run in k8s.yml would only reject late: the charts render, the
+  # alert rules parse and pass their unit tests, the dashboards are valid JSON.
+  deploy-config:
+    runs-on: ubuntu-latest
+    env:
+      PROMETHEUS: quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Helm charts lint and render
+        run: |
+          for chart in deploy/helm/*/; do
+            helm lint "$chart"
+            helm template check "$chart" > /dev/null
+          done
+      - name: Alert rules and their unit tests (promtool)
+        run: |
+          rules="$PWD/deploy/helm/observability/rules"
+          docker run --rm -v "$rules:/rules:ro" -w /rules --entrypoint /bin/promtool "$PROMETHEUS" check rules alerts.yaml
+          docker run --rm -v "$rules:/rules:ro" -w /rules --entrypoint /bin/promtool "$PROMETHEUS" test rules alerts.test.yaml
+      - name: Dashboards are valid JSON
+        run: for file in deploy/helm/observability/dashboards/*.json; do jq empty "$file"; done
+
   demo:
     needs: check
     runs-on: ubuntu-latest
@@ -63,6 +87,9 @@ jobs:
       contents: read
       packages: write
     strategy:
+      # A failed push of one image (the registry drops a connection now and then) must not cancel
+      # the pushes of the others.
+      fail-fast: false
       matrix:
         include:
           - { image: orders, target: runtime }

@@ -18,6 +18,13 @@ kafka:
     orders: { writes: orders.events.v1, reads: [inventory.events.v1, payments.events.v1] }
     inventory: { writes: inventory.events.v1, reads: [orders.events.v1] }
     payments: { writes: payments.events.v1, reads: [inventory.events.v1, orders.events.v1] }
+  extraMetrics:
+    enabled: true
+    groupRegex: '^(orders|inventory|payments)$'
+    collectionIntervalMs: 5000
+    resources:
+      requests: { cpu: 50m, memory: 192Mi }
+      limits: { memory: 384Mi }
   resources:
     requests: { cpu: 250m, memory: 1Gi }
     limits: { memory: 1Gi }

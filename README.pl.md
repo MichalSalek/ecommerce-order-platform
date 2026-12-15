@@ -2,7 +2,7 @@
 
 [English](README.md) | **Polski**
 
-> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Następne będą śledzenie, metryki i testy obciążeniowe, a potem API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
+> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Trzeci trwa: śledzenie, metryki, alerty i dashboardy już działają, zostały jeszcze limit sztuk w wyprzedaży i testy obciążeniowe. Czwarty etap to API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
 
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
@@ -75,12 +75,14 @@ Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient o id
 Potrzebne są Docker z Compose (buduje obrazy), Node.js 24, [kind](https://kind.sigs.k8s.io/) 0.33, kubectl i Terraform 1.14 lub nowszy.
 
 ```bash
-npm run k8s:up      # buduje obrazy, potem terraform apply: klaster, operatory, dane, usługi
+npm run k8s:up      # buduje obrazy, potem terraform apply: klaster, operatory, Kafka i bazy, usługi, obserwowalność
 npm run k8s:demo    # to samo demo przez bramę pod http://localhost:8088
 npm run k8s:down    # terraform destroy
 ```
 
-Jedno `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) tworzy klaster kind z węzłem sterującym i dwoma roboczymi, instaluje operatory przez Helm, a potem dwa charty z tego repozytorium: [`data`](deploy/helm/data) (Kafka i bazy) oraz [`order-platform`](deploy/helm/order-platform) (migracje, usługi, brama). Na moim komputerze trwa to około czterech minut. CI wykonuje to samo wdrożenie przy każdym pushu na `main` zmieniającym kod, charty albo skrypty ([`k8s.yml`](.github/workflows/k8s.yml)).
+Ta sama brama udostępnia narzędzia obserwowalności pod osobnymi nazwami hostów: Grafanę pod `http://grafana.localhost:8088` (dwa dashboardy platformy można oglądać bez logowania), Jaegera pod `http://jaeger.localhost:8088` i Prometheusa pod `http://prometheus.localhost:8088` (aktywne alerty pod `/alerts`). Przeglądarki i curl kierują `*.localhost` na ten komputer. `npm run k8s:up -- -var observability=false` tworzy klaster bez tych narzędzi.
+
+Jedno `terraform apply` ([`deploy/terraform/kind`](deploy/terraform/kind)) tworzy klaster kind z węzłem sterującym i dwoma roboczymi, instaluje przez Helm operatory i kube-prometheus-stack (Prometheus i Grafana), a potem trzy charty z tego repozytorium: [`data`](deploy/helm/data) (Kafka i bazy), [`observability`](deploy/helm/observability) (kolektor śladów, Jaeger, cele dla Prometheusa, alerty, dashboardy) oraz [`order-platform`](deploy/helm/order-platform) (migracje, usługi, brama). Na moim komputerze trwa to około czterech minut. CI wykonuje to samo wdrożenie przy każdym pushu na `main` zmieniającym kod, charty albo skrypty ([`k8s.yml`](.github/workflows/k8s.yml)).
 
 ```mermaid
 flowchart LR
@@ -96,6 +98,12 @@ flowchart LR
     end
     strimzi[operator Strimzi] -.zarządza.-> k
     cnpg[operator CloudNativePG] -.zarządza.-> odb & idb & pdb
+    subgraph przestrzenie nazw observability i monitoring
+      col[kolektor OpenTelemetry] --> jaeger[Jaeger]
+      prom[Prometheus<br/>alerty] --> grafana[Grafana]
+    end
+    o & i & p -.ślady.-> col
+    prom -.odczytuje metryki.-> o & i & p
 ```
 
 `export KUBECONFIG=deploy/terraform/kind/kubeconfig` daje dostęp przez kubectl, na przykład `kubectl -n shop get pods,hpa,pdb` albo `kubectl -n shop logs -l app.kubernetes.io/name=orders -f`.
@@ -174,7 +182,15 @@ Usługi korzystają z [`@confluentinc/kafka-javascript`](https://github.com/conf
 
 ### Co mierzą usługi
 
-Każda usługa udostępnia metryki Prometheusa pod `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)). Są wśród nich czas obsługi żądań w podziale na szablony tras (a nie na pełne adresy, bo każde zamówienie dawałoby osobną serię), próby obsługi wiadomości według zdarzenia i wyniku (obsłużona, ponowiona, wysłana do dead-letter) razem z ich czasem, duplikaty pominięte przez inbox i opublikowane zdarzenia. Do tego dochodzą zaległości outboxa i wiek najstarszego zdarzenia, zamówienia według stanu końcowego razem z czasem sagi, wywołania operatora płatności według wyniku oraz płatności czekające na wywołanie. Każdy pod liczy zaległości zapytaniem do bazy co pięć sekund, więc wszystkie pody jednej usługi podają tę samą wartość. Prometheus, Grafana i alerty oparte na tych metrykach dojdą w kolejnym kroku.
+Każda usługa udostępnia metryki Prometheusa pod `GET /metrics` ([`metrics.ts`](packages/telemetry/src/metrics.ts)). Są wśród nich czas obsługi żądań w podziale na szablony tras (a nie na pełne adresy, bo każde zamówienie dawałoby osobną serię), próby obsługi wiadomości według zdarzenia i wyniku (obsłużona, ponowiona, wysłana do dead-letter) razem z ich czasem, duplikaty pominięte przez inbox i opublikowane zdarzenia. Do tego dochodzą zaległości outboxa i wiek najstarszego zdarzenia, zamówienia według stanu końcowego razem z czasem sagi, wywołania operatora płatności według wyniku oraz płatności czekające na wysłanie do operatora. Każdy pod co pięć sekund odczytuje zaległości z bazy, więc wszystkie pody jednej usługi podają tę samą wartość.
+
+### Obserwowanie systemu na klastrze
+
+**Jak to zwykle wygląda:** dashboard pełen wykresów CPU i pamięci, a alerty ustawione na tych samych metrykach. Tyle że obciążony pod wcale nie musi szkodzić klientowi, a konsument, który przestał działać, nie raportuje już niczego, więc jego własna metryka lagu milknie dokładnie wtedy, gdy jest najbardziej potrzebna.
+
+**Jak jest tutaj:** Prometheus co pięć sekund odczytuje `/metrics` każdego poda ([`monitors.yaml`](deploy/helm/observability/templates/monitors.yaml)). Lag konsumentów pochodzi od brokerów, a nie od samych konsumentów: komponent extra metrics ze Strimziego odczytuje zatwierdzone offsety trzech grup konsumentów, więc lag konsumenta, który przestał działać, nadal rośnie. Proxy Envoy w bramie raportują kody odpowiedzi, które naprawdę dostali klienci, także błędy zwrócone przez samego Envoya. [Alerty](deploy/helm/observability/rules/alerts.yaml) dotyczą objawów, które odczułby klient: grupa konsumentów zostaje w tyle, usługa przestaje ponawiać wiadomość i odkłada ją do dead-letter, zdarzenie zbyt długo czeka w outboxie, płatność zbyt długo czeka na operatora albo brama zwraca zbyt wiele błędów 5xx. Każdy alert ma [testy jednostkowe](deploy/helm/observability/rules/alerts.test.yaml), które `promtool` uruchamia w CI na przykładowych seriach danych: przy jednych alert musi się włączyć, przy innych nie może. Dwa dashboardy Grafany, przepływ zamówień oraz Kafka z outboxami, są plikami JSON w charcie. Usługi wysyłają spany do kolektora OpenTelemetry, który przekazuje je do Jaegera. `otel.sampleRatio` w charcie pozwala zachować ślady tylko części zamówień. Zachowany ślad ma wtedy spany ze wszystkich usług, bo decyzja o jego zachowaniu przechodzi razem z zamówieniem przez wszystkie usługi.
+
+**Co to daje:** [pipeline klastra](scripts/k8s-observability.ts) sprawdza po demo, że Prometheus odczytuje metryki z każdego poda usług, z eksportera lagu i z bramy, że Prometheus wczytał wszystkie pięć alertów i po bezawaryjnym przebiegu demo żaden się nie włącza, że Grafana udostępnia oba dashboardy i że Jaeger przechowuje ślad obejmujący wszystkie trzy usługi.
 
 ### Kafka i bazy na Kubernetesie: operatory zamiast ręcznych StatefulSetów
 
@@ -233,8 +249,10 @@ Usługi stoją za [Envoy Gateway](https://gateway.envoyproxy.io/) skonfigurowany
 | Czy system przetrwa aktualizację i usuwanie podów?                                            | [Zamówienia składane w trakcie aktualizacji i usuwania podów, a potem sprawdzane](scripts/under-load.ts), w [pipeline klastra](.github/workflows/k8s.yml) |
 | Czy jedna usługa może sięgnąć do bazy innej usługi?                                           | [Próby połączeń z poda zamówień i z gołego poda](scripts/k8s-isolation.sh), w tym samym pipeline                                                          |
 | Czy jedna usługa może pisać do topiku innej usługi?                                           | [Zapis do topiku płatności jako usługa magazynu i bez logowania](scripts/k8s-isolation.sh), w tym samym pipeline                                          |
+| Czy alert włącza się wtedy, kiedy powinien, i tylko wtedy?                                    | [Testy jednostkowe reguł w promtool](deploy/helm/observability/rules/alerts.test.yaml), w CI                                                              |
+| Czy klaster zbiera to, co raportują usługi?                                                   | [Cele Prometheusa, wczytane alerty, dashboardy i ślad z trzech usług](scripts/k8s-observability.ts), w pipeline klastra                                   |
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) sprawdza formatowanie i typy, uruchamia linter, testy jednostkowe i integracyjne oraz demo na kontenerach. Obrazy skanuje Trivy, a potem CI wysyła je do GitHub Container Registry: obrazy trzech usług i `migrate` dostają tag z SHA commita, tag `main` dla najnowszego buildu gałęzi i numer wersji przy wydaniu, na przykład `docker pull ghcr.io/michalsalek/ecommerce-order-platform/orders:main`. CodeQL skanuje kod. Drugi pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) tworzy Terraformem klaster kind i uruchamia na nim demo, sprawdzenie izolacji oraz aktualizację i usuwanie podów w trakcie składania zamówień.
+CI ([`ci.yml`](.github/workflows/ci.yml)) sprawdza formatowanie i typy, uruchamia linter, testy jednostkowe i integracyjne oraz demo na kontenerach, renderuje charty Helm i uruchamia testy jednostkowe reguł alertów. Obrazy skanuje Trivy, a potem CI wysyła je do GitHub Container Registry: obrazy trzech usług i `migrate` dostają tag z SHA commita, tag `main` dla najnowszego buildu gałęzi i numer wersji przy wydaniu. Obraz można pobrać na przykład poleceniem `docker pull ghcr.io/michalsalek/ecommerce-order-platform/orders:main`. CodeQL skanuje kod. Drugi pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) tworzy Terraformem klaster kind i uruchamia na nim demo oraz sprawdzenie obserwowalności i izolacji, a w trakcie składania zamówień aktualizuje i usuwa pody.
 
 ```bash
 npm run build      # klienci Prisma i TypeScript
@@ -251,7 +269,8 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 ## Ograniczenia
 
 - Wszędzie działa jeden broker Kafki. W Compose trzy bazy dzieli jeden serwer PostgreSQL, a na kind każda baza ma jedną instancję. Charty pozwalają ustawić więcej (`kafka.replicas`, `postgres.instances`), ale przełączanie awaryjne brokera i bazy nie jest jeszcze sprawdzane.
-- Autoskaler skaluje według CPU. Dla konsumentów lepszym sygnałem jest lag, a to wymaga metryk z kolejnego etapu.
+- Autoskaler skaluje według CPU. Dla konsumentów lepszym sygnałem jest lag. Prometheus już go zbiera, ale skalowanie według niego wymaga adaptera metryk (KEDA albo prometheus-adapter), którego klaster nie ma.
+- Prometheus przechowuje metryki przez jeden dzień, a Jaeger trzyma ślady w pamięci do restartu poda. Alerty nie są nigdzie wysyłane, widać je tylko w Prometheusie.
 - Konsumenci korzystają z klasycznego protokołu grup Kafki: przy domyślnym przydziale partycji typu eager każdy dodany albo usunięty pod na kilka sekund wstrzymuje partycje grupy na czas rebalansu. Dlatego na Kubernetesie zamówienie czeka do 10 s, a nie 5 s jak w demo na Compose, przy których część zamówień w trakcie aktualizacji klastra została anulowana. Nowszy protokół konsumenta (KIP-848) rebalansuje bez zatrzymywania grupy, ale nie jest jeszcze wypróbowany.
 - Ruch wewnątrz klastra nie jest szyfrowany: klienci Kafki logują się przez SCRAM na listenerze bez TLS, a klaster nie ma service mesh. W stosie Compose Kafka w ogóle nie wymaga logowania.
 - Operator płatności jest atrapą. Atrapa przechowuje rekordy idempotencji w tabeli bazy płatności, a prawdziwy operator trzyma je u siebie.
@@ -263,7 +282,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 ## Dalej
 
-Następne będą Prometheus, Grafana i alerty na klastrze, bramka wyprzedaży w Redisie i testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
+Następne będą limit sztuk w wyprzedaży i testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
 
 ## Licencja
 

@@ -30,6 +30,12 @@ variable "kafka_replicas" {
   default = 1
 }
 
+variable "observability" {
+  description = "Prometheus, Grafana, Jaeger and an OpenTelemetry collector next to the platform."
+  type        = bool
+  default     = true
+}
+
 variable "rollout" {
   description = "Any new value restarts the service pods with a rolling update."
   type        = string

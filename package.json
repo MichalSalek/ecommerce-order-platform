@@ -24,7 +24,7 @@
     "test:int": "vitest run --project integration",
     "demo": "node scripts/demo.ts",
     "k8s:up": "scripts/k8s-up.sh",
-    "k8s:demo": "GATEWAY_URL=http://localhost:8088 node scripts/demo.ts",
+    "k8s:demo": "GATEWAY_URL=http://localhost:8088 JAEGER_URL=http://jaeger.localhost:8088 node scripts/demo.ts",
     "k8s:down": "terraform -chdir=deploy/terraform/kind destroy -auto-approve"
   },
   "devDependencies": {

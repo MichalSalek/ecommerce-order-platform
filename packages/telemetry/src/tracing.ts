@@ -13,7 +13,13 @@ import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-ho
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 import { resourceFromAttributes } from '@opentelemetry/resources'
-import { BatchSpanProcessor, type SpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace'
+import {
+  BatchSpanProcessor,
+  ParentBasedSampler,
+  type SpanProcessor,
+  TraceIdRatioBasedSampler,
+  TracerProvider,
+} from '@opentelemetry/sdk-trace'
 import { PrismaInstrumentation } from '@prisma/instrumentation'
 
 export { SpanKind }
@@ -36,7 +42,15 @@ export function startTracing(service: string, processors?: SpanProcessor[]): () 
       ? [new BatchSpanProcessor({ exporter: new OTLPTraceExporter(), scheduledDelayMillis: EXPORT_DELAY_MS })]
       : [])
   if (spanProcessors.length === 0) return async () => {}
-  const provider = new TracerProvider({ resource: resourceFromAttributes({ 'service.name': service }), spanProcessors })
+  // The share of new traces to keep, OTEL_TRACES_SAMPLER_ARG as in the SDK's own configuration
+  // (default all). A trace continued from a caller or an event follows the caller's decision, so
+  // a kept order keeps every span of every service.
+  const ratio = Number(process.env.OTEL_TRACES_SAMPLER_ARG ?? '1')
+  const provider = new TracerProvider({
+    resource: resourceFromAttributes({ 'service.name': service }),
+    sampler: new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(Number.isFinite(ratio) ? ratio : 1) }),
+    spanProcessors,
+  })
   context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
   propagation.setGlobalPropagator(new W3CTraceContextPropagator())
   trace.setGlobalTracerProvider(provider)

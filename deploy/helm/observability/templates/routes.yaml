@@ -1,0 +1,41 @@
+# The UIs on the platform's gateway, by host name. The routes live next to the Gateway, whose
+# listener takes routes from its own namespace only; a ReferenceGrant lets each of them point at
+# a Service in another namespace.
+{{- $routes := list
+  (dict "name" "grafana" "host" .Values.hosts.grafana "namespace" .Values.monitoring.namespace "service" .Values.monitoring.grafana.service "port" .Values.monitoring.grafana.port)
+  (dict "name" "prometheus" "host" .Values.hosts.prometheus "namespace" .Values.monitoring.namespace "service" .Values.monitoring.prometheus.service "port" .Values.monitoring.prometheus.port)
+  (dict "name" "jaeger" "host" .Values.hosts.jaeger "namespace" .Release.Namespace "service" "jaeger" "port" 16686) }}
+{{- range $routes }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Values.platformNamespace }}
+  labels: {{- include "obs.labels" (dict "root" $ "name" .name) | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $.Values.gateway }}
+  hostnames: [{{ .host }}]
+  rules:
+    - backendRefs:
+        - name: {{ .service }}
+          namespace: {{ .namespace }}
+          port: {{ .port }}
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: {{ $.Values.platformNamespace }}-{{ .name }}
+  namespace: {{ .namespace }}
+  labels: {{- include "obs.labels" (dict "root" $ "name" .name) | nindent 4 }}
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: {{ $.Values.platformNamespace }}
+  to:
+    - group: ''
+      kind: Service
+      name: {{ .service }}
+{{- end }}

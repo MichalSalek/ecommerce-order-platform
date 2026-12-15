@@ -51,6 +51,15 @@ spec:
     authorization:
       type: simple
       superUsers: [ops]
+{{- if .Values.kafka.extraMetrics.enabled }}
+  # Consumer group lag read from the brokers, as kafka_consumergroup_lag: unlike a client's own
+  # report, it keeps growing while a consumer is dead.
+  extraMetrics:
+    groupRegex: {{ .Values.kafka.extraMetrics.groupRegex | quote }}
+    collectionIntervalMs: {{ .Values.kafka.extraMetrics.collectionIntervalMs }}
+    prometheusEndpoint: {}
+    resources: {{- toYaml .Values.kafka.extraMetrics.resources | nindent 6 }}
+{{- end }}
   entityOperator:
     topicOperator: {}
     # Creates a Secret with a generated password for each KafkaUser.

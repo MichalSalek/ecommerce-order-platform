@@ -1,0 +1,78 @@
+rule_files: [alerts.yaml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      # Lag grows for a minute while a consumer is dead, then the group catches up.
+      - series: 'kafka_consumergroup_lag{consumergroup="inventory",topic="orders.events.v1",partition="0"}'
+        values: '0 80 150 300 400 500 0 0'
+      - series: 'kafka_consumergroup_lag{consumergroup="inventory",topic="orders.events.v1",partition="1"}'
+        values: '0x7'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ConsumerLagHigh
+        exp_alerts: []
+      - eval_time: 75s
+        alertname: ConsumerLagHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, consumergroup: inventory, topic: orders.events.v1 }
+            exp_annotations: { summary: 'inventory is 500 messages behind on orders.events.v1' }
+      - eval_time: 105s
+        alertname: ConsumerLagHigh
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'eop_messages_total{service="payments",topic="orders.events.v1",event="OrderCancelled@1",outcome="dead_letter",pod="a"}'
+        values: '0 0 1 1 1'
+      - series: 'eop_messages_total{service="payments",topic="orders.events.v1",event="OrderCancelled@1",outcome="ok",pod="a"}'
+        values: '0 10 20 30 40'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: MessagesDeadLettered
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: MessagesDeadLettered
+        exp_alerts:
+          - exp_labels: { severity: critical, service: payments, topic: orders.events.v1, event: OrderCancelled@1 }
+            exp_annotations: { summary: 'payments dead-lettered OrderCancelled@1 from orders.events.v1' }
+
+  - interval: 15s
+    input_series:
+      # Two pods of one service report the same backlog; one alert, not two.
+      - series: 'eop_outbox_oldest_pending_seconds{service="orders",pod="a"}'
+        values: '0 0 45 60 75 90 105 120'
+      - series: 'eop_outbox_oldest_pending_seconds{service="orders",pod="b"}'
+        values: '0 0 45 60 75 90 105 120'
+      - series: 'eop_payments_oldest_pending_seconds{service="payments",pod="a"}'
+        values: '0 13 0 13 0 13 0 13'
+    alert_rule_test:
+      - eval_time: 105s
+        alertname: OutboxBacklogOld
+        exp_alerts:
+          - exp_labels: { severity: warning, service: orders }
+            exp_annotations: { summary: 'orders has an event waiting 120 s to be published' }
+      # The demo's slow payment takes 13 s; that is not stuck.
+      - eval_time: 105s
+        alertname: PaymentsStuck
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="http-10080",envoy_response_code_class="2"}'
+        values: '0+1000x20'
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="http-10080",envoy_response_code_class="5"}'
+        values: '0+5x8 40+50x11'
+      # Scrapes of the proxy's stats listener are not client traffic and must not dilute the share.
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="eg-stats-http",envoy_response_code_class="2"}'
+        values: '0+100000x20'
+    alert_rule_test:
+      # 0.5 % of requests fail: under the threshold.
+      - eval_time: 2m
+        alertname: EdgeErrorRateHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: EdgeErrorRateHigh
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations: { summary: '4.762% of requests at the gateway end in 5xx' }

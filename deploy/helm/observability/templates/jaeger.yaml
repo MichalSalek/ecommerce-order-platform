@@ -1,0 +1,81 @@
+{{- $ctx := dict "root" $ "name" "jaeger" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jaeger
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+data:
+  config.yaml: |
+    service:
+      extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          exporters: [jaeger_storage_exporter]
+    extensions:
+      healthcheckv2:
+        use_v2: true
+        http:
+          endpoint: 0.0.0.0:13133
+      jaeger_query:
+        storage:
+          traces: memstore
+      jaeger_storage:
+        backends:
+          memstore:
+            memory:
+              max_traces: {{ .Values.jaeger.maxTraces }}
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+    exporters:
+      jaeger_storage_exporter:
+        trace_storage: memstore
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: jaeger
+  template:
+    metadata:
+      labels: {{- include "obs.labels" $ctx | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson .Values.jaeger | sha256sum }}
+    spec:
+      containers:
+        - name: jaeger
+          image: {{ .Values.jaeger.image }}
+          args: [--config=/etc/jaeger/config.yaml]
+          ports:
+            - { name: otlp-grpc, containerPort: 4317 }
+            - { name: ui, containerPort: 16686 }
+            - { name: health, containerPort: 13133 }
+          readinessProbe:
+            httpGet: { path: /status, port: health }
+          resources: {{- toYaml .Values.jaeger.resources | nindent 12 }}
+          securityContext: {{- include "obs.securityContext" $ctx | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/jaeger }
+      volumes:
+        - name: config
+          configMap: { name: jaeger }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: jaeger
+  ports:
+    - { name: otlp-grpc, port: 4317, targetPort: otlp-grpc }
+    - { name: ui, port: 16686, targetPort: ui }

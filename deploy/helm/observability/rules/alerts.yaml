@@ -1,0 +1,46 @@
+# Alerts on symptoms: each one says that orders are late, lost to a dead letter or failing at the
+# edge, not that some process looks busy. Unit tests: alerts.test.yaml (promtool test rules).
+groups:
+  - name: order-platform
+    rules:
+      # Lag as the brokers see it, so it keeps growing when a consumer is dead and reports nothing.
+      - alert: ConsumerLagHigh
+        expr: sum by (consumergroup, topic) (kafka_consumergroup_lag) > 100
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.consumergroup }} is {{ $value }} messages behind on {{ $labels.topic }}'
+      # A dead letter is a message a service gave up on: a saga step that will not happen by itself.
+      - alert: MessagesDeadLettered
+        expr: sum by (service, topic, event) (increase(eop_messages_total{outcome="dead_letter"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.service }} dead-lettered {{ $labels.event }} from {{ $labels.topic }}'
+      # Every pod of a service reports the same backlog of its database, hence max.
+      - alert: OutboxBacklogOld
+        expr: max by (service) (eop_outbox_oldest_pending_seconds) > 30
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.service }} has an event waiting {{ $value }} s to be published'
+      - alert: PaymentsStuck
+        expr: max by (service) (eop_payments_oldest_pending_seconds) > 60
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'a payment has waited {{ $value }} s for the provider'
+      # 5xx as clients see them at the gateway, including those Envoy answers itself. The proxy's
+      # own admin, stats and readiness listeners (Prometheus scraping it) are left out.
+      - alert: EdgeErrorRateHigh
+        expr: |
+          sum(rate(envoy_http_downstream_rq_xx{envoy_response_code_class="5", envoy_http_conn_manager_prefix!~"admin|eg-.*"}[2m]))
+            / sum(rate(envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix!~"admin|eg-.*"}[2m])) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $value | humanizePercentage }} of requests at the gateway end in 5xx'

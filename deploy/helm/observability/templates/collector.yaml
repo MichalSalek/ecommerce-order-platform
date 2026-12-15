@@ -1,0 +1,80 @@
+{{- $ctx := dict "root" $ "name" "otel-collector" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 20
+    exporters:
+      otlp_grpc:
+        endpoint: jaeger:4317
+        tls:
+          insecure: true
+        # Batches in the exporter's queue; the batch processor is deprecated.
+        sending_queue:
+          batch: {}
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter]
+          exporters: [otlp_grpc]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels: {{- include "obs.labels" $ctx | nindent 8 }}
+      annotations:
+        checksum/config: {{ toJson .Values.collector | sha256sum }}
+    spec:
+      containers:
+        - name: collector
+          image: {{ .Values.collector.image }}
+          args: [--config=/etc/otelcol/config.yaml]
+          ports:
+            - { name: otlp-http, containerPort: 4318 }
+            - { name: health, containerPort: 13133 }
+          readinessProbe:
+            httpGet: { path: /, port: health }
+          resources: {{- toYaml .Values.collector.resources | nindent 12 }}
+          securityContext: {{- include "obs.securityContext" $ctx | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/otelcol }
+      volumes:
+        - name: config
+          configMap: { name: otel-collector }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  labels: {{- include "obs.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: otel-collector
+  ports:
+    - { name: otlp-http, port: 4318, targetPort: otlp-http }

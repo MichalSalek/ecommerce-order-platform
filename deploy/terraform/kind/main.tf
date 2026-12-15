@@ -1,7 +1,8 @@
 locals {
-  kubeconfig = abspath("${path.module}/kubeconfig")
-  namespace  = "shop"
-  node_port  = 30080
+  kubeconfig    = abspath("${path.module}/kubeconfig")
+  namespace     = "shop"
+  node_port     = 30080
+  otel_endpoint = var.observability ? "http://otel-collector.observability:4318" : ""
 }
 
 resource "kind_cluster" "this" {
@@ -96,8 +97,11 @@ resource "helm_release" "data" {
   namespace        = local.namespace
   create_namespace = true
   chart            = "${path.module}/../../helm/data"
-  set              = [{ name = "kafka.replicas", value = tostring(var.kafka_replicas) }]
-  depends_on       = [helm_release.strimzi, helm_release.cnpg]
+  set = [
+    { name = "kafka.replicas", value = tostring(var.kafka_replicas) },
+    { name = "kafka.extraMetrics.enabled", value = tostring(var.observability) },
+  ]
+  depends_on = [helm_release.strimzi, helm_release.cnpg]
 }
 
 # Helm waits for Deployments and Jobs, not for custom resources, so the services would start
@@ -117,6 +121,32 @@ resource "terraform_data" "data_ready" {
   }
 }
 
+# Observability: Prometheus and Grafana from kube-prometheus-stack, then the platform's collector,
+# Jaeger, scrape targets, alerts, dashboards and routes on the gateway (deploy/helm/observability).
+
+resource "helm_release" "monitoring" {
+  count            = var.observability ? 1 : 0
+  name             = "monitoring"
+  namespace        = "monitoring"
+  create_namespace = true
+  repository       = "oci://ghcr.io/prometheus-community/charts"
+  chart            = "kube-prometheus-stack"
+  version          = "96.2.2"
+  timeout          = 600
+  values           = [file("${path.module}/values/kube-prometheus-stack.yaml")]
+}
+
+resource "helm_release" "observability" {
+  count            = var.observability ? 1 : 0
+  name             = "observability"
+  namespace        = "observability"
+  create_namespace = true
+  chart            = "${path.module}/../../helm/observability"
+  set              = [{ name = "platformNamespace", value = local.namespace }]
+  # The routes go into the platform's namespace, which the data release creates.
+  depends_on = [helm_release.monitoring, helm_release.envoy_gateway, helm_release.data]
+}
+
 # Services, migrations and the gateway.
 
 resource "helm_release" "platform" {
@@ -129,7 +159,9 @@ resource "helm_release" "platform" {
     [
       { name = "gateway.nodePort", value = tostring(local.node_port) },
       { name = "rollout", value = var.rollout, type = "string" },
+      { name = "otel.endpoint", value = local.otel_endpoint, type = "string" },
+      { name = "metricsNamespace", value = var.observability ? "monitoring" : "", type = "string" },
     ],
   )
-  depends_on = [terraform_data.data_ready, terraform_data.images, helm_release.envoy_gateway, helm_release.metrics_server]
+  depends_on = [terraform_data.data_ready, terraform_data.images, helm_release.envoy_gateway, helm_release.metrics_server, helm_release.observability]
 }

@@ -1,0 +1,34 @@
+# Where the platform and its Kafka run, and the Gateway its routes attach to.
+platformNamespace: shop
+kafkaCluster: kafka
+gateway: order-platform
+
+# Where kube-prometheus-stack runs (deploy/terraform/kind), for the routes to its UIs.
+monitoring:
+  namespace: monitoring
+  grafana: { service: monitoring-grafana, port: 80 }
+  prometheus: { service: kps-prometheus, port: 9090 }
+
+# Host names on the platform's gateway; browsers and curl resolve *.localhost to this machine.
+hosts:
+  grafana: grafana.localhost
+  jaeger: jaeger.localhost
+  prometheus: prometheus.localhost
+
+# Receives OTLP/HTTP from the services and passes the traces on to Jaeger.
+collector:
+  image: otel/opentelemetry-collector:0.167.0
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+# Keeps traces in memory: they last as long as the pod, up to maxTraces.
+jaeger:
+  image: jaegertracing/jaeger:2.23.0
+  maxTraces: 20000
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 768Mi }
+
+# How often Prometheus reads the services' GET /metrics.
+scrapeInterval: 5s

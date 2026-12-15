@@ -1,8 +1,9 @@
 name: k8s
 
 # The whole platform on a kind cluster, built by the same Terraform as locally: operators, Kafka,
-# databases, migrations, services and the gateway. Then the demo through the gateway, a rolling
-# upgrade and killed pods while orders keep coming, and the demo again.
+# databases, migrations, services, the gateway and the observability stack. Then the demo through
+# the gateway, the metrics, alerts, dashboards and traces it leaves, a rolling upgrade and killed
+# pods while orders keep coming, and the demo again.
 on:
   push:
     branches: [main]
@@ -81,6 +82,8 @@ jobs:
         run: scripts/k8s-up.sh
       - name: Demo through the gateway
         run: npm run k8s:demo
+      - name: Prometheus targets and alerts, Grafana dashboards, a trace across the services in Jaeger
+        run: node scripts/k8s-observability.ts
       - name: Network isolation between services
         run: scripts/k8s-isolation.sh
       - name: Rolling upgrade under load (migrations run again as a pre-upgrade hook)
@@ -89,6 +92,14 @@ jobs:
         run: node scripts/under-load.ts --allow-timeouts scripts/k8s-kill-pods.sh
       - name: Demo after the upgrade
         run: npm run k8s:demo
+      - name: Resources the stack takes on the runner
+        if: always()
+        run: |
+          set +e
+          free -m
+          df -h /
+          kubectl top nodes
+          kubectl top pods -A --sort-by=memory | head -25
       - name: Cluster state
         if: failure()
         run: |
