@@ -4,6 +4,8 @@ images:
   orders: order-platform/orders:local
   inventory: order-platform/inventory:local
   payments: order-platform/payments:local
+  # Prisma CLI and the migrations of every service, for the pre-install and pre-upgrade Jobs.
+  migrate: order-platform/migrate:local
 imagePullPolicy: IfNotPresent
 
 # Name of the Strimzi Kafka cluster from the data chart (kafka.name there).

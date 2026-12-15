@@ -17,7 +17,7 @@ export interface TestPostgres {
 // One PostgreSQL with one database per service, migrated with the same `prisma migrate deploy`
 // the services run in production.
 export async function startPostgres(): Promise<TestPostgres> {
-  const container = await new PostgreSqlContainer('postgres:17').start()
+  const container = await new PostgreSqlContainer('postgres:17.12').start()
   const url = (database: string) =>
     `postgresql://${container.getUsername()}:${container.getPassword()}@${container.getHost()}:${container.getPort()}/${database}`
   const admin = new pg.Client({ connectionString: url(container.getDatabase()) })

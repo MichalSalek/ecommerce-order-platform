@@ -15,12 +15,13 @@ variable "gateway_host_port" {
 }
 
 variable "images" {
-  description = "Service images built on the host and loaded into the kind nodes."
+  description = "Service images and the migrate image, built on the host and loaded into the kind nodes."
   type        = map(string)
   default = {
     orders    = "order-platform/orders:local"
     inventory = "order-platform/inventory:local"
     payments  = "order-platform/payments:local"
+    migrate   = "order-platform/migrate:local"
   }
 }
 

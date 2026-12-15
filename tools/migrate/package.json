@@ -1,0 +1,16 @@
+{
+  "name": "@eop/migrate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Prisma CLI for the migrate image. Kept out of the npm workspaces: there it would be a production package and land in every service image",
+  "dependencies": {
+    "prisma": "7.10.1"
+  },
+  "allowScripts": {
+    "@prisma/engines@7.10.1": true,
+    "prisma": false
+  },
+  "overrides": {
+    "effect": "^3.22.1"
+  }
+}

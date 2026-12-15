@@ -26,9 +26,12 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: migrate
-          image: {{ index $.Values.images $name }}
+          image: {{ $.Values.images.migrate }}
           imagePullPolicy: {{ $.Values.imagePullPolicy }}
-          command: [../../node_modules/.bin/prisma, migrate, deploy]
+          # The migrate image holds every service's migrations; the working directory picks this
+          # service's prisma.config.ts, and with it the schema.
+          workingDir: /repo/apps/{{ $name }}
+          args: [migrate, deploy]
           env:
             {{- include "op.env" $ctx | nindent 12 }}
             - name: HOME

@@ -4,15 +4,20 @@ name: order-platform
 
 x-service: &service
   restart: unless-stopped
+
+# One image with the Prisma CLI and every service's migrations; each service starts after its own
+# migration has finished, as the Helm hook Job does on Kubernetes.
+x-migrate: &migrate
+  build: { context: ., target: migrate }
+  image: order-platform/migrate:local
+  restart: 'no'
   depends_on:
     postgres:
-      condition: service_healthy
-    kafka:
       condition: service_healthy
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.12
     environment:
       POSTGRES_USER: platform
       POSTGRES_PASSWORD: platform
@@ -48,16 +53,26 @@ services:
       interval: 5s
       retries: 30
 
+  orders-migrate:
+    <<: *migrate
+    working_dir: /repo/apps/orders
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
+
   orders:
     <<: *service
-    build: { context: ., args: { APP: orders } }
+    build: { context: ., target: runtime, args: { APP: orders } }
     image: order-platform/orders:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
+    depends_on:
+      orders-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/orders
       KAFKA_BROKERS: kafka:9092
       ORDER_TIMEOUT_MS: ${ORDER_TIMEOUT_MS:-5000}
-    ports: ['127.0.0.1:3001:3001']
+    ports: ['127.0.0.1:${ORDERS_PORT:-3001}:3001']
     healthcheck:
       test:
         [
@@ -69,15 +84,25 @@ services:
       interval: 3s
       retries: 40
 
+  inventory-migrate:
+    <<: *migrate
+    working_dir: /repo/apps/inventory
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/inventory
+
   inventory:
     <<: *service
-    build: { context: ., args: { APP: inventory } }
+    build: { context: ., target: runtime, args: { APP: inventory } }
     image: order-platform/inventory:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
+    depends_on:
+      inventory-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/inventory
       KAFKA_BROKERS: kafka:9092
-    ports: ['127.0.0.1:3002:3002']
+    ports: ['127.0.0.1:${INVENTORY_PORT:-3002}:3002']
     healthcheck:
       test:
         [
@@ -89,15 +114,25 @@ services:
       interval: 3s
       retries: 40
 
+  payments-migrate:
+    <<: *migrate
+    working_dir: /repo/apps/payments
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/payments
+
   payments:
     <<: *service
-    build: { context: ., args: { APP: payments } }
+    build: { context: ., target: runtime, args: { APP: payments } }
     image: order-platform/payments:local
-    command: ['sh', '-c', '../../node_modules/.bin/prisma migrate deploy && exec node dist/main.js']
+    depends_on:
+      payments-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql://platform:platform@postgres:5432/payments
       KAFKA_BROKERS: kafka:9092
-    ports: ['127.0.0.1:3003:3003']
+    ports: ['127.0.0.1:${PAYMENTS_PORT:-3003}:3003']
     healthcheck:
       test:
         [
@@ -111,7 +146,7 @@ services:
 
   # Optional browser view of topics, messages and consumer lag: docker compose --profile tools up -d
   kafka-ui:
-    image: ghcr.io/kafbat/kafka-ui:latest
+    image: ghcr.io/kafbat/kafka-ui:v1.5.1
     profiles: [tools]
     depends_on: [kafka]
     environment:

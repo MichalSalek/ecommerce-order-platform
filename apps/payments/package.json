@@ -21,7 +21,9 @@
     "@prisma/client": "7.10.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "zod": "^4.6.7",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
     "prisma": "7.10.1"
   }
 }
