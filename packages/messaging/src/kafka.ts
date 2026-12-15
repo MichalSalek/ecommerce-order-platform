@@ -3,8 +3,30 @@ import { PARTITIONS, TOPIC_RETENTION_MS, TOPIC_SEGMENT_MS } from '@eop/contracts
 
 export type Kafka = KafkaJS.Kafka
 
-export function createKafka(clientId: string, brokers: string[]): Kafka {
-  return new KafkaJS.Kafka({ kafkaJS: { clientId, brokers, logLevel: KafkaJS.logLevel.WARN } })
+export interface KafkaLogin {
+  username: string
+  password: string
+}
+
+// Without a login the connection is plain text with no authentication, as in Compose and the tests;
+// the kind cluster requires SCRAM-SHA-512.
+export function createKafka(clientId: string, brokers: string[], login?: KafkaLogin): Kafka {
+  return new KafkaJS.Kafka({
+    kafkaJS: {
+      clientId,
+      brokers,
+      logLevel: KafkaJS.logLevel.WARN,
+      ...(login && { sasl: { mechanism: 'scram-sha-512', ...login } }),
+    },
+  })
+}
+
+// Reads the login from KAFKA_USERNAME and KAFKA_PASSWORD; both or neither.
+export function kafkaLogin(env: { KAFKA_USERNAME?: string; KAFKA_PASSWORD?: string }): KafkaLogin | undefined {
+  if (!env.KAFKA_USERNAME && !env.KAFKA_PASSWORD) return undefined
+  if (!env.KAFKA_USERNAME || !env.KAFKA_PASSWORD)
+    throw new Error('set both KAFKA_USERNAME and KAFKA_PASSWORD, or neither')
+  return { username: env.KAFKA_USERNAME, password: env.KAFKA_PASSWORD }
 }
 
 // Local runs and tests create their topics here. On Kubernetes the topics are declared as resources

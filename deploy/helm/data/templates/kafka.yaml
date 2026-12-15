@@ -27,12 +27,15 @@ spec:
     version: {{ .Values.kafka.version }}
     metadataVersion: {{ .Values.kafka.metadataVersion }}
     listeners:
-      # Plain text inside the cluster only. Strimzi turns networkPolicyPeers into a NetworkPolicy,
-      # so only the platform's own pods reach the brokers.
+      # Inside the cluster only, without TLS, but every client logs in with SCRAM-SHA-512 as its
+      # own KafkaUser (users.yaml) and gets only what its ACLs allow. Strimzi turns
+      # networkPolicyPeers into a NetworkPolicy, so only the platform's own pods reach the brokers.
       - name: plain
         port: 9092
         type: internal
         tls: false
+        authentication:
+          type: scram-sha-512
         networkPolicyPeers:
           - podSelector:
               matchLabels:
@@ -45,5 +48,10 @@ spec:
       transaction.state.log.replication.factor: {{ include "data.rf" . }}
       transaction.state.log.min.isr: {{ include "data.minIsr" . }}
       group.initial.rebalance.delay.ms: 0
+    authorization:
+      type: simple
+      superUsers: [ops]
   entityOperator:
     topicOperator: {}
+    # Creates a Secret with a generated password for each KafkaUser.
+    userOperator: {}

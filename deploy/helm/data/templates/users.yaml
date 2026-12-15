@@ -1,0 +1,35 @@
+{{- range $name, $user := .Values.kafka.users }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: {{ $name }}
+  labels:
+    strimzi.io/cluster: {{ $.Values.kafka.name }}
+spec:
+  authentication:
+    type: scram-sha-512
+  authorization:
+    type: simple
+    acls:
+      - resource: { type: topic, name: {{ $user.writes }} }
+        operations: [Write, Describe]
+      {{- range $topic := $user.reads }}
+      - resource: { type: topic, name: {{ $topic }} }
+        operations: [Read, Describe]
+      - resource: { type: topic, name: {{ $topic }}.dlq }
+        operations: [Write, Describe]
+      {{- end }}
+      - resource: { type: group, name: {{ $name }} }
+        operations: [Read]
+{{- end }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: ops
+  labels:
+    strimzi.io/cluster: {{ .Values.kafka.name }}
+spec:
+  authentication:
+    type: scram-sha-512

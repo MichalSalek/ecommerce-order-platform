@@ -15,6 +15,14 @@ helm.sh/chart: {{ .root.Chart.Name }}-{{ .root.Chart.Version }}
   value: {{ printf "%s-kafka-bootstrap:9092" .root.Values.kafkaCluster | quote }}
 - name: KAFKA_CREATE_TOPICS
   value: "false"
+# The KafkaUser of the same name in the data chart; the User Operator keeps its password here.
+- name: KAFKA_USERNAME
+  value: {{ .name | quote }}
+- name: KAFKA_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name }}
+      key: password
 - name: PORT
   value: {{ .svc.port | quote }}
 {{- range $key, $value := .svc.env }}

@@ -86,7 +86,7 @@ ok    flash sale: 50 buyers, 10 units    CONFIRMED 10, REJECTED 40, left 0
 
 The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `:3002/docs` (inventory) and `:3003/docs` (payments). `docker compose --profile tools up -d` adds a Kafka UI on `http://localhost:8080` to browse topics, messages and consumer lag.
 
-A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack).
+A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack). If a port is taken, move it, for example `ORDERS_PORT=3011 docker compose up --build --detach --wait` and `ORDERS_URL=http://localhost:3011 npm run demo` (also `INVENTORY_PORT`, `PAYMENTS_PORT`).
 
 `GET /health` reports ready only when the database answers and the service's Kafka consumer has been given its partitions since start; `GET /health/live` only says the process is up ([`HealthController`](apps/orders/src/health.controller.ts), [tests](apps/orders/src/health.controller.spec.ts)). Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out. Readiness does not follow a later broker outage: the client reconnects by itself, and taking the HTTP API out of rotation on every rebalance would do more harm.
 
@@ -138,7 +138,7 @@ NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmj
 
 **What happens here:** each handler starts by inserting the message id into an `inbox_message` table in the same transaction as its effect ([`claimInbox`](packages/messaging/src/inbox.ts)). A second delivery hits the primary key, the handler does nothing, and the offset moves on.
 
-**What it gives:** at-least-once delivery with effects that happen once. [The tests](test/inventory-concurrency.int-spec.ts) redeliver a reservation and a cancellation and check that the stock moved only once.
+**What it gives:** at-least-once delivery with effects that happen once. [The tests](test/inventory-concurrency.int-spec.ts) redeliver a reservation and a cancellation and check that the stock moved only once. Both tables are pruned every minute ([`prune`](packages/outbox/src/prune.ts)): published events after an hour, inbox rows after nine days. Topics keep messages for seven days and close a segment every day, and Kafka deletes only closed segments, so a message can be read for at most eight days; its inbox row outlives every copy that can still arrive.
 
 ### Selling the last unit
 
@@ -160,17 +160,17 @@ NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmj
 
 **What usually happens:** the order waits for payment forever, or a timeout cancels it while the charge is still in flight and the customer pays for nothing.
 
-**What happens here:** the orders service is the only one that times orders out. When it cancels, it publishes `OrderCancelled`; inventory returns the stock and payments either refunds the charge or, if the cancellation arrived first, records the order as skipped so the reservation is never charged. The card provider is never called inside a database transaction: payments first records the charge as in flight (`CHARGING`), calls the provider, then records the result. A cancellation that arrives during the charge is noted on that row, and the charge is refunded as soon as it succeeds. Each of these short steps takes the same per-order advisory lock, so every arrival order ends in one state ([`Payments`](apps/payments/src/payments.ts)). A message is marked handled only when its work is complete, so a crash mid-charge leaves the row in `CHARGING` and the redelivered message resumes it; the provider gets the order id as its idempotency key and charges once.
+**What happens here:** the orders service is the only one that times orders out. When it cancels, it publishes `OrderCancelled`; inventory returns the stock and payments either refunds the charge or, if the cancellation arrived first, records the order as skipped so the reservation is never charged. The card provider is called neither inside a database transaction nor by the Kafka handler. The handler only records what has to happen (`CHARGING`, or `REFUNDING` after a cancellation) and is done; a [worker](apps/payments/src/worker.ts) takes such rows with a lease, calls the provider and records the result. A cancellation that arrives during the charge is noted on that row, and the charge is refunded as soon as it succeeds. Every step takes the same per-order advisory lock, so every arrival order ends in one state ([`Payments`](apps/payments/src/payments.ts)). A failed call is tried again after a growing pause, and a worker that dies mid-call leaves a lease that runs out, so another pod repeats the call; the provider gets the order id as its idempotency key and charges once.
 
-**What it gives:** [the end-to-end test](test/saga.int-spec.ts) places an order with a slow bank, sees it cancelled with `payment_timeout`, the stock returned and the late charge refunded. [A payments test](test/payments.int-spec.ts) holds the provider's answer and drives each interleaving by hand: cancellation during the charge, before it and after it, a crash mid-charge and a declined card.
+**What it gives:** [the end-to-end test](test/saga.int-spec.ts) places an order with a slow bank, sees it cancelled with `payment_timeout`, the stock returned and the late charge refunded. [A payments test](test/payments.int-spec.ts) holds the provider's answer and drives each interleaving by hand: cancellation during the charge, before it and after it, a failed call, a worker that dies holding a lease and a declined card.
 
 ### Retries and dead letters
 
 **What usually happens:** a message that keeps failing is retried forever and blocks its partition, or is dropped and lost.
 
-**What happens here:** the consumer retries in place with exponential backoff, five attempts by default. Then the message goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it. An error that says the database or the network is away is different: that message is retried until it passes, with the backoff capped at five seconds, because sending a compensation to the dead-letter topic during a ten-second database restart would leave the saga half undone ([`isTransient`](packages/messaging/src/transient.ts)). On shutdown a retry stops without committing the offset, and the next owner of the partition gets the message again.
+**What happens here:** a failed message is retried with exponential backoff, five attempts by default. Then it goes to `<topic>.dlq` with headers that say why, after how many attempts and from which partition and offset ([`EventConsumer`](packages/messaging/src/consumer.ts)). A message that does not match any known event contract goes there at once, because retrying cannot fix it. An error that says the database or the network is away is different: that message is retried until it passes, with the backoff capped at five seconds, because sending a compensation to the dead-letter topic during a ten-second database restart would leave the saga half undone ([`isTransient`](packages/messaging/src/transient.ts)). The retry does not wait inside the handler: the consumer pauses the message's partition, the client goes back to the message, and the partition resumes after the backoff. With this client a handler that waited would stall more than its partition: it fetches new messages only when no handler is busy, and it answers a rebalance only while fetching.
 
-**What it gives:** the order of events per order is kept and nothing disappears silently. Partitions are consumed in parallel, so a slow or failing message holds back only its own partition, one sixth of the orders. That cost is acceptable for short database operations; a slow card provider still holds back its partition while payments waits for it, and slow work such as sending e-mail belongs on a work queue with per-message retries. That is where RabbitMQ comes in, in a later stage.
+**What it gives:** the order of events per order is kept and nothing disappears silently. A failing message holds back only its own partition, one sixth of the orders, while the others and any rebalance go on; [a test](test/outbox-and-dead-letters.int-spec.ts) keeps one message failing while a message on another partition has to be handled and a new consumer has to join the group. Handlers therefore do only short database work: the card provider is called by the payments worker, and slow work such as sending e-mail belongs on a work queue with per-message retries. That is where RabbitMQ comes in, in a later stage.
 
 ### Event contracts
 
@@ -196,7 +196,7 @@ The services use [`@confluentinc/kafka-javascript`](https://github.com/confluent
 
 **What usually happens:** the application migrates its database on start. With two replicas starting at once both try, and a failed migration shows up as a crash loop.
 
-**What happens here:** a [Job](deploy/helm/order-platform/templates/migrations.yaml) runs `prisma migrate deploy` as a Helm `pre-install` and `pre-upgrade` hook, so the new pods start only after the schema is in place, and a failed migration stops the release before any pod changes. Migrations stay additive (expand, then contract in a later release), because the old pods keep serving during the rolling update.
+**What happens here:** a [Job](deploy/helm/order-platform/templates/migrations.yaml) runs `prisma migrate deploy` as a Helm `pre-install` and `pre-upgrade` hook, so the new pods start only after the schema is in place, and a failed migration stops the release before any pod changes. Migrations stay additive (expand, then contract in a later release), because the old pods keep serving during the rolling update. The Job uses a separate `migrate` image with the Prisma CLI and the migrations of all three services ([`Dockerfile`](Dockerfile)), so the service images carry only their production dependencies: 534 MB instead of 974 MB, of which 333 MB is the Node.js base image. Compose does the same with a `*-migrate` service that each service waits for.
 
 ### Shutting down without losing work
 
@@ -210,9 +210,9 @@ The services use [`@confluentinc/kafka-javascript`](https://github.com/confluent
 
 **What usually happens:** every pod in the cluster can open a connection to every database.
 
-**What happens here:** NetworkPolicies ([services](deploy/helm/order-platform/templates/services.yaml), [databases](deploy/helm/data/templates/postgres.yaml)) let the gateway reach the services, each service reach only its own database and Kafka, and each database accept only its own service, its replicas and the operator. Strimzi turns `networkPolicyPeers` on the Kafka listener into a policy of its own. The services do not call each other at all, so no service-to-service traffic is allowed.
+**What happens here:** NetworkPolicies ([services](deploy/helm/order-platform/templates/services.yaml), [databases](deploy/helm/data/templates/postgres.yaml)) let the gateway reach the services, each service reach only its own database and Kafka, and each database accept only its own service, its replicas and the operator. Strimzi turns `networkPolicyPeers` on the Kafka listener into a policy of its own. The services do not call each other at all, so no service-to-service traffic is allowed. Kafka also checks who is calling: every service logs in with SCRAM-SHA-512 as its own `KafkaUser`, whose ACLs let it write only its own topic and the dead-letter topics of what it reads, read only the topics it consumes and use only its own consumer group ([`users.yaml`](deploy/helm/data/templates/users.yaml)). The operator generates the passwords into Secrets that the pods read; an `ops` superuser serves [`kafka-cli.sh`](scripts/kafka-cli.sh), which runs the Kafka tools in the broker pod, for example `scripts/kafka-cli.sh kafka-consumer-groups.sh --describe --group payments`.
 
-**What it gives:** a bug or a leaked credential in orders cannot read payments. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) checks both sides in CI: from an orders pod (its egress rules) and from a bare pod of the platform with no egress rules, which the databases and the services still turn away.
+**What it gives:** a bug or a leaked credential in orders cannot read payments. [`k8s-isolation.sh`](scripts/k8s-isolation.sh) checks both sides in CI: from an orders pod (its egress rules) and from a bare pod of the platform with no egress rules, which the databases and the services still turn away. It also tries to write to the payments topic as inventory, which Kafka refuses, and without a login, which Kafka does not answer.
 
 ### Traffic in: Gateway API
 
@@ -224,21 +224,24 @@ The [Terraform configuration](deploy/terraform/kind/main.tf) creates the kind cl
 
 ## How I verify a change
 
-| Question                                                | Where the answer comes from                                                                                            |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                                                 |
-| Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)                        |
-| Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                                            |
-| Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)                    |
-| Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts)                   |
-| Does a database outage send compensations to the DLQ?   | [A handler failing as if the database were down, past the last attempt](test/outbox-and-dead-letters.int-spec.ts)      |
-| Can a cancellation and a slow charge both take money?   | [Payments with the provider's answer held back](test/payments.int-spec.ts)                                             |
-| Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)                          |
-| Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                     |
-| Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml) |
-| Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                             |
+| Question                                                | Where the answer comes from                                                                                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Is the saga's decision right for every state and input? | [Unit tests of `decide`](apps/orders/src/saga.spec.ts)                                                                         |
+| Can two buyers take the same last unit?                 | [200 concurrent reservations against a real PostgreSQL](test/inventory-concurrency.int-spec.ts)                                |
+| Do two relay instances publish out of order?            | [Two relays polling one database](test/outbox-and-dead-letters.int-spec.ts)                                                    |
+| Is an event lost or applied twice after a crash?        | [Relay killed between publish and commit, then the inbox](test/outbox-and-dead-letters.int-spec.ts)                            |
+| Does a poisoned message stop the consumer?              | [Dead-letter test with a failing handler and invalid JSON](test/outbox-and-dead-letters.int-spec.ts)                           |
+| Does a database outage send compensations to the DLQ?   | [A handler failing as if the database were down, past the last attempt](test/outbox-and-dead-letters.int-spec.ts)              |
+| Does one failing message stall the rest of the pod?     | [A message kept failing while another partition and a new consumer must get through](test/outbox-and-dead-letters.int-spec.ts) |
+| Can a cancellation and a slow charge both take money?   | [Payments with the provider's answer held back](test/payments.int-spec.ts)                                                     |
+| Is a charge lost when the worker dies mid-call?         | [A lease taken and never released, then another worker](test/payments.int-spec.ts)                                             |
+| Do the three services agree on every outcome?           | [Saga test: three NestJS apps, PostgreSQL and Kafka in Testcontainers](test/saga.int-spec.ts)                                  |
+| Does the packaged system work?                          | CI starts the Docker Compose stack and runs [the demo](scripts/demo.ts) against it                                             |
+| Does it survive a rolling upgrade and killed pods?      | [Orders placed during both, then checked](scripts/under-load.ts), in [the cluster pipeline](.github/workflows/k8s.yml)         |
+| Can one service reach another service's database?       | [Probes from an orders pod and a bare pod](scripts/k8s-isolation.sh), in the same pipeline                                     |
+| Can one service write to another service's topic?       | [A write to the payments topic as inventory and without a login](scripts/k8s-isolation.sh), in the same pipeline               |
 
-CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers, an image scan with Trivy, and pushes the images to GitHub Container Registry from `main`. CodeQL scans the code. A second pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) builds the kind cluster with Terraform and runs the demo, the isolation check, a rolling upgrade and killed pods under load.
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs formatting, linting, type checks, unit and integration tests, the demo against the containers and an image scan with Trivy, then pushes the images to GitHub Container Registry: the three services and `migrate`, tagged with the commit, with `main` for the newest build of the branch and with the version for a release, for example `docker pull ghcr.io/michalsalek/ecommerce-order-platform/orders:main`. CodeQL scans the code. A second pipeline ([`k8s.yml`](.github/workflows/k8s.yml)) builds the kind cluster with Terraform and runs the demo, the isolation check, a rolling upgrade and killed pods under load.
 
 ```bash
 npm run build      # Prisma clients and TypeScript
@@ -257,10 +260,10 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 - One Kafka broker everywhere; one PostgreSQL server for the three databases in Compose and one instance per database on kind. The charts accept more (`kafka.replicas`, `postgres.instances`), but broker failover and database switchover are not exercised yet.
 - The autoscaler scales on CPU. For the consumers, lag is the better signal; that needs the metrics of the next stage.
 - The consumers use Kafka's classic group protocol: with the default eager assignment, every pod added or removed pauses the group's partitions for a few seconds while it rebalances. That is why orders time out after 10 s on Kubernetes rather than the 5 s of the Compose demo, which cancelled some orders during an upgrade on the cluster. The newer consumer protocol (KIP-848) rebalances without stopping the group; it is not tried yet.
-- Traffic inside the cluster is not encrypted (plain Kafka listener, no service mesh).
-- The payment provider is a fake. It remembers its idempotency keys in the memory of one process, so a charge resumed after a crash, or by another replica, would be taken again; a real provider keeps those keys on its side.
-- Any pod labelled as part of the platform can publish to any topic: Kafka has no authentication or ACLs yet.
-- v0.2.1 changed how payments record a charge. Pods of v0.2.0 do not know the new states, so a running v0.2.0 release is upgraded with payments stopped first ([migration 0002](apps/payments/prisma/migrations/0002_charge_outside_transaction/migration.sql)); fresh installs are not affected.
+- Traffic inside the cluster is not encrypted: Kafka clients log in with SCRAM over a plain-text listener, and there is no service mesh. In the Compose stack Kafka has no login at all.
+- The payment provider is a fake. Its idempotency records sit in a table of the payments database, which stands in for the records a real provider keeps on its side.
+- v0.2.1 and v0.2.2 changed how payments record and make a charge. Older pods do not know the new states and steps, so a running v0.2.0 or v0.2.1 release is upgraded with payments stopped first ([migration 0002](apps/payments/prisma/migrations/0002_charge_outside_transaction/migration.sql), [migration 0003](apps/payments/prisma/migrations/0003_settle_in_worker/migration.sql)); fresh installs are not affected.
+- `npm audit` reports advisories for `tar`, which the Kafka client's installer (node-pre-gyp) uses to unpack the client's prebuilt binary from its GitHub release. node-pre-gyp needs tar 7, no fixed 7.x exists, and tar 8 breaks the install; the images do not contain tar.
 - The demo's flash sale shows correctness, not throughput. Load tests with recorded numbers come in a later stage.
 - No authentication yet; the stock endpoint that sets stock levels is an operator tool for the demo.
 

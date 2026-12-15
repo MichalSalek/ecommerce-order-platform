@@ -1,12 +1,20 @@
 import { Logger } from '@nestjs/common'
 import { ALL_TOPICS, dlqTopic } from '@eop/contracts'
-import { createKafka, EventConsumer, type EventHandler, ensureTopics, KafkaEventPublisher } from '@eop/messaging'
+import {
+  createKafka,
+  EventConsumer,
+  type EventHandler,
+  ensureTopics,
+  KafkaEventPublisher,
+  type KafkaLogin,
+} from '@eop/messaging'
 import { prune } from './prune.js'
 import { OutboxRelay, type RunInTransaction } from './relay.js'
 
 export interface RuntimeOptions {
   service: string
   brokers: string[]
+  login?: KafkaLogin
   createTopics: boolean
   transaction: RunInTransaction
   consume: { groupId: string; topics: string[]; handler: EventHandler; maxAttempts?: number; backoffMs?: number }
@@ -35,7 +43,7 @@ export class EventRuntime {
 
   constructor(private readonly options: RuntimeOptions) {
     this.logger = new Logger(`EventRuntime:${options.service}`)
-    this.kafka = createKafka(options.service, options.brokers)
+    this.kafka = createKafka(options.service, options.brokers, options.login)
     this.publisher = new KafkaEventPublisher(this.kafka)
     this.relay = new OutboxRelay(options.transaction, this.publisher)
     this.consumer = new EventConsumer(this.kafka, options.consume, options.consume.handler)

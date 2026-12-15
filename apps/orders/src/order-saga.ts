@@ -28,15 +28,16 @@ export class OrderSaga {
     if (!order) throw new Error(`event for unknown order ${orderId}`)
     const transition = decide(order.status, input)
     if (!transition) return null
+    const reason = 'reason' in transition ? transition.reason : null
     await tx.$executeRaw`
-      UPDATE orders SET status = ${transition.to}::"OrderStatus", reason = COALESCE(${transition.reason ?? null}, reason),
-        updated_at = now()
+      UPDATE orders SET status = ${transition.to}::"OrderStatus", reason = COALESCE(${reason}, reason), updated_at = now()
       WHERE id = ${orderId}::uuid`
-    if (transition.emit === 'OrderConfirmed@1') {
-      await appendToOutbox(tx, TOPICS.orders, [createEvent('OrderConfirmed@1', 'orders', { orderId })])
-    } else if (transition.emit === 'OrderCancelled@1') {
-      const reason = input.kind === 'Timeout' ? 'payment_timeout' : 'payment_failed'
-      await appendToOutbox(tx, TOPICS.orders, [createEvent('OrderCancelled@1', 'orders', { orderId, reason })])
+    if (transition.to === 'CONFIRMED') {
+      await appendToOutbox(tx, TOPICS.orders, [createEvent(transition.emit, 'orders', { orderId })])
+    } else if (transition.to === 'CANCELLED') {
+      await appendToOutbox(tx, TOPICS.orders, [
+        createEvent(transition.emit, 'orders', { orderId, reason: transition.reason }),
+      ])
     }
     return transition.to
   }

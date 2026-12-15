@@ -14,6 +14,7 @@ export class PaymentsEvents implements OnApplicationBootstrap, OnApplicationShut
     this.runtime = new EventRuntime({
       service: 'payments',
       brokers: config.brokers,
+      login: config.kafkaLogin,
       createTopics: config.KAFKA_CREATE_TOPICS,
       transaction: inTransaction(db),
       consume: {

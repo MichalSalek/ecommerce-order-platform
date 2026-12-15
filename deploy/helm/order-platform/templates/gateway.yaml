@@ -2,7 +2,7 @@
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
-  name: order-platform
+  name: {{ .Values.gateway.className }}
 spec:
   controllerName: gateway.envoyproxy.io/gatewayclass-controller
 ---
@@ -33,7 +33,7 @@ kind: Gateway
 metadata:
   name: order-platform
 spec:
-  gatewayClassName: order-platform
+  gatewayClassName: {{ .Values.gateway.className }}
   infrastructure:
     parametersRef:
       group: gateway.envoyproxy.io

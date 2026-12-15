@@ -101,7 +101,7 @@ resource "helm_release" "data" {
 }
 
 # Helm waits for Deployments and Jobs, not for custom resources, so the services would start
-# before Kafka, the topics and the databases exist.
+# before Kafka, the topics, the Kafka users' secrets and the databases exist.
 resource "terraform_data" "data_ready" {
   triggers_replace = [helm_release.data.metadata.revision]
 
@@ -111,6 +111,7 @@ resource "terraform_data" "data_ready" {
       set -e
       kubectl -n ${local.namespace} wait kafka --all --for=condition=Ready --timeout=15m
       kubectl -n ${local.namespace} wait kafkatopic --all --for=condition=Ready --timeout=5m
+      kubectl -n ${local.namespace} wait kafkauser --all --for=condition=Ready --timeout=5m
       kubectl -n ${local.namespace} wait clusters.postgresql.cnpg.io --all --for=condition=Ready --timeout=10m
     EOT
   }

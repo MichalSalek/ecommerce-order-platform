@@ -15,7 +15,12 @@ kafkaCluster: kafka
 rollout: '1'
 
 gateway:
+  # false renders no GatewayClass, Gateway or HTTPRoutes: the services are then reachable only
+  # inside the cluster, for example behind a gateway managed elsewhere.
   enabled: true
+  # The GatewayClass this chart creates for Envoy Gateway; a second release in the same cluster
+  # needs another name, since GatewayClasses are cluster-wide.
+  className: order-platform
   # kind maps this node port to the host (deploy/terraform/kind).
   nodePort: 30080
 

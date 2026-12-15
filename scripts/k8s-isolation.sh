@@ -2,7 +2,8 @@
 # Checks the NetworkPolicies from two pods. An orders pod reaches its own database and Kafka but
 # not another database or another service's API (its egress policy). A bare pod of the platform,
 # with no egress policy of its own, is still turned away by the databases and the services
-# (their ingress policies), while Kafka lets it in.
+# (their ingress policies). Kafka lets it connect, but then asks for a login, and the ACLs keep a
+# logged-in service to its own topics.
 set -euo pipefail
 image=$(kubectl -n shop get deploy orders -o jsonpath='{.spec.template.spec.containers[0].image}')
 orders=pod/$(kubectl -n shop get pod -l app.kubernetes.io/name=orders,app.kubernetes.io/component=api -o jsonpath='{.items[0].metadata.name}')
@@ -32,4 +33,26 @@ expect isolation-probe kafka-kafka-bootstrap 9092 open
 expect isolation-probe orders-db-rw 5432 blocked
 expect isolation-probe payments-db-rw 5432 blocked
 expect isolation-probe payments 3003 blocked
+# Runs a Kafka producer in a pod: as the pod's own Kafka user when it has one, else without a login.
+kafka_write() {
+  local from=$1 topic=$2 want=$3 got
+  got=$(kubectl -n shop exec "$from" -- node -e "
+    const { KafkaJS } = require('@confluentinc/kafka-javascript')
+    const login = process.env.KAFKA_USERNAME
+      ? { sasl: { mechanism: 'scram-sha-512', username: process.env.KAFKA_USERNAME, password: process.env.KAFKA_PASSWORD } }
+      : {}
+    const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['kafka-kafka-bootstrap:9092'], logLevel: KafkaJS.logLevel.NOTHING, ...login } })
+    const producer = kafka.producer()
+    setTimeout(() => { console.log('no-answer'); process.exit(0) }, 15000)
+    producer.connect()
+      .then(() => producer.send({ topic: '$topic', messages: [{ value: 'isolation probe' }] }))
+      .then(() => console.log('written'), (e) => console.log(e.type || e.code || e.message))
+      .finally(() => process.exit(0))")
+  printf '%-22s %-28s %-8s (expected %s)
+' "${from#pod/}" "write $topic" "$got" "$want"
+  [ "$got" = "$want" ] || failed=1
+}
+inventory=pod/$(kubectl -n shop get pod -l app.kubernetes.io/name=inventory,app.kubernetes.io/component=api -o jsonpath='{.items[0].metadata.name}')
+kafka_write "$inventory" payments.events.v1 ERR_TOPIC_AUTHORIZATION_FAILED
+kafka_write isolation-probe payments.events.v1 no-answer
 exit $failed

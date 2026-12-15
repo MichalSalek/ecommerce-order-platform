@@ -69,14 +69,15 @@ describe('outbox relay and dead letters', () => {
     const events = Array.from({ length: 30 }, () => createEvent('OrderConfirmed@1', 'orders', { orderId }))
     for (const event of events) await inTransaction(db)((tx) => appendToOutbox(tx, 'relay.pair.test', [event]))
 
-    const publisher = new KafkaEventPublisher(kafka)
-    const relays = [1, 2].map(() => new OutboxRelay(inTransaction(db), publisher, { batchSize: 4 }))
+    // Two instances, each with its own producer, as two pods would have.
+    const publishers = [new KafkaEventPublisher(kafka), new KafkaEventPublisher(kafka)]
+    const relays = publishers.map((publisher) => new OutboxRelay(inTransaction(db), publisher, { batchSize: 4 }))
     let published = 0
     while ((await db.outboxEvent.count({ where: { topic: 'relay.pair.test', publishedAt: null } })) > 0) {
       const counts = await Promise.all(relays.map((relay) => relay.relayOnce()))
       published += counts.reduce((a, b) => a + b, 0)
     }
-    await publisher.disconnect()
+    await Promise.all(publishers.map((publisher) => publisher.disconnect()))
 
     expect(published).toBe(30)
     const received = await readTopic(kafka, 'relay.pair.test', 30)

@@ -7,11 +7,11 @@ export type SagaInput =
   | { kind: 'PaymentFailed' }
   | { kind: 'Timeout' }
 
-export interface Transition {
-  to: OrderStatus
-  reason?: string
-  emit?: 'OrderConfirmed@1' | 'OrderCancelled@1'
-}
+export type Transition =
+  | { to: 'RESERVED' }
+  | { to: 'REJECTED'; reason: string }
+  | { to: 'CONFIRMED'; emit: 'OrderConfirmed@1' }
+  | { to: 'CANCELLED'; reason: 'payment_failed' | 'payment_timeout'; emit: 'OrderCancelled@1' }
 
 const OPEN: readonly OrderStatus[] = ['PENDING', 'RESERVED']
 

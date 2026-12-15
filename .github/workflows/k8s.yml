@@ -94,6 +94,6 @@ jobs:
         run: |
           set +e
           kubectl get pods -A -o wide
-          kubectl -n shop get kafka,kafkatopic,clusters.postgresql.cnpg.io,gateway,httproute,jobs
+          kubectl -n shop get kafka,kafkatopic,kafkauser,clusters.postgresql.cnpg.io,gateway,httproute,jobs
           kubectl get events -A --sort-by=.lastTimestamp | tail -60
           for app in orders inventory payments; do kubectl -n shop logs -l app.kubernetes.io/name=$app --all-containers --tail=80 --prefix; done

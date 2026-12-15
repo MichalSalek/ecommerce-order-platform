@@ -13,6 +13,7 @@ export class OrdersEvents implements OnApplicationBootstrap, OnApplicationShutdo
     this.runtime = new EventRuntime({
       service: 'orders',
       brokers: config.brokers,
+      login: config.kafkaLogin,
       createTopics: config.KAFKA_CREATE_TOPICS,
       transaction: inTransaction(db),
       consume: {

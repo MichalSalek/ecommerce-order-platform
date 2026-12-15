@@ -5,11 +5,19 @@ kafka:
   version: 4.4.0
   metadataVersion: 4.4-IV2
   # One combined controller and broker is enough for kind and CI; with 3 the topics get 3 replicas
-  # and min.insync.replicas 2, so a broker can be drained without losing writes.
+  # and min.insync.replicas 2, so a broker can be drained without losing writes. Choose it for a
+  # new cluster: raising it later also needs a partition reassignment, which this chart does not do.
   replicas: 1
   storage: 2Gi
   partitions: 6
   topics: [orders.events.v1, inventory.events.v1, payments.events.v1]
+  # One Kafka user per service: it writes its own topic, reads the topics it consumes, writes their
+  # dead-letter topics (its consumer sends failed messages there) and uses its consumer group,
+  # named after the service. "ops" is a superuser for scripts/kafka-cli.sh.
+  users:
+    orders: { writes: orders.events.v1, reads: [inventory.events.v1, payments.events.v1] }
+    inventory: { writes: inventory.events.v1, reads: [orders.events.v1] }
+    payments: { writes: payments.events.v1, reads: [inventory.events.v1, orders.events.v1] }
   resources:
     requests: { cpu: 250m, memory: 1Gi }
     limits: { memory: 1Gi }

@@ -13,6 +13,7 @@ export class InventoryEvents implements OnApplicationBootstrap, OnApplicationShu
     this.runtime = new EventRuntime({
       service: 'inventory',
       brokers: config.brokers,
+      login: config.kafkaLogin,
       createTopics: config.KAFKA_CREATE_TOPICS,
       transaction: inTransaction(db),
       consume: { groupId: 'inventory', topics: [TOPICS.orders], handler: (event) => reservations.handle(event) },
