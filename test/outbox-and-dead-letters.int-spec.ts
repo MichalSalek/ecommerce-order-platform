@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { createEvent, dlqTopic, type Envelope } from '@eop/contracts'
+import { type AnyEnvelope, createEvent, dlqTopic, type Envelope } from '@eop/contracts'
 import { claimInbox, createKafka, EventConsumer, ensureTopics, type Kafka, KafkaEventPublisher } from '@eop/messaging'
 import { appendToOutbox, OutboxRelay } from '@eop/outbox'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -111,6 +111,61 @@ describe('outbox relay and dead letters', () => {
     expect(byAttempts['3']?.headers['dlq-error']).toContain('downstream is down')
     expect(byAttempts['1']?.headers['dlq-error']).toContain('not JSON')
     expect(byAttempts['1']?.headers['dlq-source']).toMatch(/^poison\.test\/0\/\d+$/)
+  })
+
+  it('keeps the other partitions and a rebalance moving while a message waits for its retry', async () => {
+    await ensureTopics(kafka, ['stall.test'], 2)
+    const orderId = randomUUID()
+    const stuck = createEvent('OrderConfirmed@1', 'orders', { orderId })
+    const behindStuck = createEvent('OrderConfirmed@1', 'orders', { orderId })
+    const other = createEvent('OrderConfirmed@1', 'orders', { orderId: randomUUID() })
+    const raw = kafka.producer()
+    await raw.connect()
+    const send = (partition: number, event: Envelope) =>
+      raw.send({ topic: 'stall.test', messages: [{ partition, key: event.key, value: JSON.stringify(event) }] })
+
+    let outage = true
+    let stuckCalls = 0
+    const handled: string[] = []
+    const handler = async (event: AnyEnvelope) => {
+      if (event.id === stuck.id && outage) {
+        stuckCalls++
+        throw Object.assign(new Error("Can't reach database server"), { code: 'P1001' })
+      }
+      handled.push(event.id)
+    }
+    const options = { groupId: 'stall-test', topics: ['stall.test'], backoffMs: 50 }
+    const first = new EventConsumer(kafka, options, handler)
+    const second = new EventConsumer(kafka, options, handler)
+    try {
+      await first.start()
+      await send(0, stuck)
+      await send(0, behindStuck)
+      await eventually(
+        async () => stuckCalls,
+        (calls) => calls >= 2,
+      )
+      // Sent once the client has nothing buffered: a handler retrying in place would keep the
+      // client from fetching it, and from answering the rebalance below.
+      await send(1, other)
+      await eventually(
+        async () => handled,
+        (ids) => ids.includes(other.id),
+        15_000,
+      )
+      await second.start()
+      await eventually(async () => second.ready, Boolean, 15_000)
+      outage = false
+      await eventually(
+        async () => handled,
+        (ids) => ids.includes(behindStuck.id),
+      )
+    } finally {
+      await raw.disconnect()
+      await Promise.all([first.stop(), second.stop()])
+    }
+    expect(handled.indexOf(stuck.id)).toBeGreaterThanOrEqual(0)
+    expect(handled.indexOf(stuck.id)).toBeLessThan(handled.indexOf(behindStuck.id))
   })
 
   it('keeps retrying past the last attempt while the database is unreachable', async () => {

@@ -15,19 +15,27 @@ export interface ConsumerOptions {
   concurrency?: number
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const MAX_BACKOFF_MS = 5_000
 
-class Stopping extends Error {}
+class RetryLater extends Error {}
 
-// Partitions are handled in parallel, messages within one partition one after another. Retries
-// happen in place, so a failing or slow message holds back the rest of its partition (and only
-// that partition) until it succeeds or goes to the dead-letter topic. That keeps the per-order
-// event order intact, at the cost of head-of-line blocking; work that may be slow for long
-// (sending e-mail) belongs on a work queue instead. A message that fails maxAttempts times goes
-// to the dead-letter topic, except when the error is transient (database or network away): that
-// one is retried until it passes or the consumer stops, and then the next owner of the partition
-// gets the message again.
+interface Failing {
+  offset: string
+  attempts: number
+  failures: number
+}
+
+// Partitions are handled in parallel, messages within one partition one after another. A failed
+// message is not retried inside the handler: the consumer pauses its partition, throws, and the
+// client seeks back to it, so the message comes again after the backoff. Nothing behind it on the
+// same partition is handled first, which keeps the per-order event order. Retrying in place would
+// be simpler but stalls more than the one partition: this client fetches new messages only while
+// no worker holds a partition, and it runs rebalance callbacks only while fetching, so a handler
+// that loops on its retries holds up the other partitions of this member and, under the eager
+// assignor, every rebalance of the group.
+// A message that fails maxAttempts times goes to the dead-letter topic, except when the error is
+// transient (database or network away): that one is retried until it passes, also by the next
+// owner of the partition after a rebalance or a shutdown.
 export class EventConsumer {
   private readonly logger: Logger
   private readonly consumer: ReturnType<Kafka['consumer']>
@@ -36,6 +44,9 @@ export class EventConsumer {
   private readonly backoffMs: number
   private assigned = false
   private stopping = false
+  // Per partition, the message that is waiting for its next attempt.
+  private readonly failing = new Map<string, Failing>()
+  private readonly resumeTimers = new Set<NodeJS.Timeout>()
 
   constructor(
     kafka: Kafka,
@@ -78,7 +89,7 @@ export class EventConsumer {
     await this.consumer.subscribe({ topics: [...this.options.topics] })
     await this.consumer.run({
       partitionsConsumedConcurrently: this.options.concurrency ?? PARTITIONS,
-      eachMessage: async ({ topic, partition, message }) => {
+      eachMessage: async ({ topic, partition, message, pause }) => {
         const value = message.value ?? Buffer.alloc(0)
         let event: AnyEnvelope
         try {
@@ -87,29 +98,48 @@ export class EventConsumer {
           await this.deadLetter(topic, partition, message.offset, value, message.key, error, 1)
           return
         }
-        // Only permanent failures count towards maxAttempts, so a long outage does not use them up.
-        let failures = 0
-        for (let attempt = 1; ; attempt++) {
-          try {
-            await this.handler(event)
+        const key = `${topic}/${partition}`
+        const previous = this.failing.get(key)
+        const state =
+          previous?.offset === message.offset ? previous : { offset: message.offset, attempts: 0, failures: 0 }
+        state.attempts++
+        try {
+          await this.handler(event)
+          this.failing.delete(key)
+          return
+        } catch (error) {
+          // Only permanent failures count towards maxAttempts, so a long outage does not use them up.
+          const transient = !(error instanceof ContractError) && isTransient(error)
+          if (!transient) state.failures++
+          if (!transient && (error instanceof ContractError || state.failures >= this.maxAttempts)) {
+            this.failing.delete(key)
+            await this.deadLetter(topic, partition, message.offset, value, message.key, error, state.attempts)
             return
-          } catch (error) {
-            const transient = !(error instanceof ContractError) && isTransient(error)
-            if (!transient) failures++
-            if (!transient && (error instanceof ContractError || failures >= this.maxAttempts)) {
-              await this.deadLetter(topic, partition, message.offset, value, message.key, error, attempt)
-              return
-            }
-            // Throwing leaves the offset uncommitted, so the next owner of the partition retries.
-            if (this.stopping) throw new Stopping(`${event.name} ${event.id} left for the next owner`)
-            this.logger.warn(
-              `${event.name} ${event.id} failed (attempt ${attempt}${transient ? ', transient' : ''}): ${String(error)}`,
-            )
-            await sleep(Math.min(this.backoffMs * 2 ** (attempt - 1), MAX_BACKOFF_MS))
           }
+          this.failing.set(key, state)
+          const delay = Math.min(this.backoffMs * 2 ** (state.attempts - 1), MAX_BACKOFF_MS)
+          // While stopping, the offset simply stays uncommitted and the next owner retries.
+          if (!this.stopping) this.resumeAfter(pause(), delay)
+          throw new RetryLater(
+            `${event.name} ${event.id} failed (attempt ${state.attempts}${transient ? ', transient' : ''}), ` +
+              `next attempt in ${delay} ms: ${String(error)}`,
+          )
         }
       },
     })
+  }
+
+  private resumeAfter(resume: () => void, delay: number): void {
+    const timer = setTimeout(() => {
+      this.resumeTimers.delete(timer)
+      try {
+        resume()
+      } catch (error) {
+        // Throws only when the consumer has disconnected meanwhile.
+        this.logger.warn(`could not resume a paused partition: ${String(error)}`)
+      }
+    }, delay)
+    this.resumeTimers.add(timer)
   }
 
   private async deadLetter(
@@ -142,6 +172,8 @@ export class EventConsumer {
   async stop(): Promise<void> {
     this.assigned = false
     this.stopping = true
+    for (const timer of this.resumeTimers) clearTimeout(timer)
+    this.resumeTimers.clear()
     await this.consumer.disconnect()
     await this.dlq.disconnect()
   }
