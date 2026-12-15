@@ -18,6 +18,22 @@ on:
       - package-lock.json
       - tsconfig.base.json
       - scripts/**
+      - tools/**
+      - .github/workflows/k8s.yml
+  pull_request:
+    paths:
+      - apps/**
+      - packages/**
+      - deploy/**
+      - Dockerfile
+      - .dockerignore
+      - .npmrc
+      - docker-compose.yml
+      - package.json
+      - package-lock.json
+      - tsconfig.base.json
+      - scripts/**
+      - tools/**
       - .github/workflows/k8s.yml
   workflow_dispatch:
 
@@ -51,6 +67,11 @@ jobs:
           curl -sSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
           sudo install -m 0755 kind /usr/local/bin/kind
+      - name: Install kubectl (the runner's own version is not pinned)
+        run: |
+          curl -sSLo kubectl https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
+          echo "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8  kubectl" | sha256sum -c -
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
       - name: Terraform format and validation
         run: |
           terraform -chdir=deploy/terraform/kind fmt -check -recursive
