@@ -121,6 +121,17 @@ describe('payments between a charge and a cancellation', () => {
     expect(await published(orderId)).toEqual([])
   })
 
+  it('charges nothing when the cancellation comes before a worker took the payment', async () => {
+    const { provider, payments, work } = setup()
+    const orderId = randomUUID()
+    await payments.handle(reserved(orderId))
+    await payments.handle(cancelled(orderId))
+    expect(await status(orderId)).toBe('SKIPPED')
+    await work()
+    expect(provider.chargeCalls).toBe(0)
+    expect(await published(orderId)).toEqual([])
+  })
+
   it('refunds a finished charge when the cancellation comes after it', async () => {
     const { provider, payments, work } = setup()
     const orderId = randomUUID()

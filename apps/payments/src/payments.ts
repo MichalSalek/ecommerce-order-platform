@@ -29,6 +29,7 @@ const MAX_RETRY_MS = 60_000
 //
 //   reservation, no row          -> CHARGING; the worker charges, then SUCCEEDED or FAILED
 //   cancellation, no row         -> SKIPPED; a later reservation charges nothing
+//   cancellation, CHARGING, never taken by a worker -> SKIPPED; the provider was never asked
 //   cancellation while CHARGING  -> cancel_requested; the charge, once it succeeds, is refunded
 //   cancellation after SUCCEEDED -> REFUNDING; the worker refunds, then REFUNDED
 //
@@ -63,8 +64,16 @@ export class Payments {
           await tx.$executeRaw`
             INSERT INTO payment (order_id, status, amount_cents) VALUES (${orderId}::uuid, 'SKIPPED', 0)`
         } else if (row.status === 'CHARGING') {
-          await tx.$executeRaw`
-            UPDATE payment SET cancel_requested = true, updated_at = now() WHERE order_id = ${orderId}::uuid`
+          // No worker has taken the row yet, so the provider has not been asked: nothing to charge.
+          // The attempts condition sits in the UPDATE, not in the read above: a worker that takes
+          // the row meanwhile wins the row lock, and the cancellation then waits for its outcome.
+          const skipped = await tx.$executeRaw`
+            UPDATE payment SET status = 'SKIPPED', updated_at = now()
+            WHERE order_id = ${orderId}::uuid AND status = 'CHARGING' AND attempts = 0`
+          if (skipped === 0) {
+            await tx.$executeRaw`
+              UPDATE payment SET cancel_requested = true, updated_at = now() WHERE order_id = ${orderId}::uuid`
+          }
         } else if (row.status === 'SUCCEEDED') {
           await tx.$executeRaw`
             UPDATE payment SET status = 'REFUNDING', lease_until = NULL, updated_at = now()

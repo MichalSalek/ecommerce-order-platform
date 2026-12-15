@@ -53,6 +53,10 @@ jobs:
   images:
     needs: [check, demo]
     runs-on: ubuntu-latest
+    # Pushes of one ref run one at a time, newest last, so the main tag ends on the newest build.
+    concurrency:
+      group: images-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write

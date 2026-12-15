@@ -95,7 +95,7 @@ export class EventConsumer {
         try {
           event = parseEvent(value)
         } catch (error) {
-          await this.deadLetter(topic, partition, message.offset, value, message.key, error, 1)
+          await this.deadLetterOrWait(pause, topic, partition, message.offset, value, message.key, error, 1)
           return
         }
         const key = `${topic}/${partition}`
@@ -112,8 +112,17 @@ export class EventConsumer {
           const transient = !(error instanceof ContractError) && isTransient(error)
           if (!transient) state.failures++
           if (!transient && (error instanceof ContractError || state.failures >= this.maxAttempts)) {
+            await this.deadLetterOrWait(
+              pause,
+              topic,
+              partition,
+              message.offset,
+              value,
+              message.key,
+              error,
+              state.attempts,
+            )
             this.failing.delete(key)
-            await this.deadLetter(topic, partition, message.offset, value, message.key, error, state.attempts)
             return
           }
           this.failing.set(key, state)
@@ -140,6 +149,23 @@ export class EventConsumer {
       }
     }, delay)
     this.resumeTimers.add(timer)
+  }
+
+  // A dead-letter topic that cannot be written (a missing ACL, the broker away) must not turn into
+  // a loop at full speed on the same message: it waits like a failed attempt and comes again.
+  private async deadLetterOrWait(
+    pause: () => () => void,
+    ...args: Parameters<EventConsumer['deadLetter']>
+  ): Promise<void> {
+    try {
+      await this.deadLetter(...args)
+    } catch (error) {
+      if (!this.stopping) this.resumeAfter(pause(), MAX_BACKOFF_MS)
+      const [topic, partition, offset] = args
+      throw new RetryLater(
+        `could not dead-letter ${topic}[${partition}]@${offset}, next attempt in ${MAX_BACKOFF_MS} ms: ${String(error)}`,
+      )
+    }
   }
 
   private async deadLetter(
