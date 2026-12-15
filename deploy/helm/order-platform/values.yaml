@@ -50,6 +50,6 @@ services:
     paths: [/payments]
     env:
       PAYMENT_LATENCY_MS: '50'
-      # Above the order timeout, below the 15 s limit of the payment transaction the fake
-      # provider runs in.
+      # Above the order timeout, so the demo sees a late charge refunded, and below the 30 s lease
+      # of the payment worker, so no second pod repeats the call meanwhile.
       PAYMENT_SLOW_MS: '13000'

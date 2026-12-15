@@ -10,13 +10,16 @@ export interface RuntimeOptions {
   transaction: RunInTransaction
   consume: { groupId: string; topics: string[]; handler: EventHandler; maxAttempts?: number; backoffMs?: number }
   jobs?: { name: string; everyMs: number; run: () => Promise<unknown> }[]
+  // Long-running loops of the service, stopped after the consumer and before the outbox flush, so
+  // what they write while finishing still leaves with this instance.
+  workers?: { start(): void; stop(): Promise<void> }[]
 }
 
 const FLUSH_MS = 5_000
 
-// Everything that moves events in and out of one service: the outbox relay, the consumer and the
-// periodic jobs. Stopping happens in reverse: no new messages first, then the jobs, then the relay
-// flushes what was already committed. The services call stop() from onApplicationShutdown, which
+// Everything that moves events in and out of one service: the outbox relay, the consumer, the
+// periodic jobs and the workers. Stopping happens in reverse: no new messages first, then the jobs
+// and the workers, then the relay flushes what was already committed. The services call stop() from onApplicationShutdown, which
 // Nest runs after the HTTP server has closed, so no request can add to the outbox after the flush.
 export class EventRuntime {
   private readonly logger: Logger
@@ -50,6 +53,7 @@ export class EventRuntime {
     for (const job of this.options.jobs ?? []) {
       this.timers.push(setInterval(() => this.runJob(job.name, job.run), job.everyMs))
     }
+    for (const worker of this.options.workers ?? []) worker.start()
   }
 
   private runJob(name: string, run: () => Promise<unknown>): void {
@@ -68,7 +72,7 @@ export class EventRuntime {
       this.logger.error(`consumer did not stop cleanly: ${String(error)}`)
     }
     for (const timer of this.timers) clearInterval(timer)
-    await Promise.all(this.inFlight)
+    await Promise.all([...this.inFlight, ...(this.options.workers ?? []).map((worker) => worker.stop())])
     await this.relay.stop()
     // Publish what is already committed, batch after batch, while the grace period allows. What is
     // left stays in the table for the next instance: nothing is lost, it only leaves later.

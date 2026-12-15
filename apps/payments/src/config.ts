@@ -10,6 +10,10 @@ const schema = z.object({
   // Round trip for customers whose id starts with "slow": reproduces a payment that outlives the
   // order's timeout.
   PAYMENT_SLOW_MS: z.coerce.number().int().min(0).default(10_000),
+  // The worker that calls the provider: how often it looks for payments to settle, and how many
+  // calls it makes at once.
+  PAYMENT_POLL_MS: z.coerce.number().int().min(10).default(100),
+  PAYMENT_CONCURRENCY: z.coerce.number().int().min(1).default(16),
 })
 
 export type PaymentsConfig = z.infer<typeof schema> & { brokers: string[] }

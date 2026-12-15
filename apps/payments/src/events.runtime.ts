@@ -4,6 +4,7 @@ import { EventRuntime } from '@eop/outbox'
 import { CONFIG, type PaymentsConfig } from './config.js'
 import { DB, type Db, inTransaction } from './db.js'
 import { Payments } from './payments.js'
+import { PaymentWorker } from './worker.js'
 
 @Injectable()
 export class PaymentsEvents implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -20,6 +21,13 @@ export class PaymentsEvents implements OnApplicationBootstrap, OnApplicationShut
         topics: [TOPICS.inventory, TOPICS.orders],
         handler: (event) => payments.handle(event),
       },
+      workers: [
+        new PaymentWorker(payments, {
+          pollMs: config.PAYMENT_POLL_MS,
+          concurrency: config.PAYMENT_CONCURRENCY,
+          leaseMs: 30_000,
+        }),
+      ],
     })
   }
 

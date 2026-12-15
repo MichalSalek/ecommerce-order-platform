@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common'
 import { type AnyEnvelope, createEvent, TOPICS } from '@eop/contracts'
-import { type SqlClient } from '@eop/messaging'
+import { claimInbox, type SqlClient } from '@eop/messaging'
 import { appendToOutbox } from '@eop/outbox'
 import { DB, type Db, inTransaction } from './db.js'
 import { PAYMENT_PROVIDER, type PaymentProvider } from './provider.js'
@@ -9,28 +9,33 @@ export const PAYMENTS_CONSUMER = 'payments'
 
 type Status = 'CHARGING' | 'SUCCEEDED' | 'FAILED' | 'REFUNDING' | 'REFUNDED' | 'SKIPPED'
 
-interface PaymentRow {
+export interface PaymentRow {
+  order_id: string
   status: Status
   payment_id: string | null
   amount_cents: number
+  customer_id: string | null
   cancel_requested: boolean
+  attempts: number
 }
 
-type Next = { do: 'done' } | { do: 'charge' } | { do: 'refund'; paymentId: string }
+const MAX_RETRY_MS = 60_000
 
 // One row per order, driven by two events that travel on different topics and can arrive in
-// either order: the reservation (charge) and the cancellation (compensate). Both take the same
-// per-order lock, but only for short database steps: the provider is never called inside a
-// transaction, so a slow charge cannot outlive the lock and race a cancellation.
+// either order: the reservation (charge) and the cancellation (compensate). The event handlers
+// only record what has to happen, in short transactions under a per-order lock. The provider is
+// called by a worker (src/worker.ts), never by a Kafka handler: a slow provider would hold up the
+// handler's partition and, with this Kafka client, the other partitions of the pod as well.
 //
-//   reservation, no row          -> CHARGING, charge outside the lock, then SUCCEEDED or FAILED
+//   reservation, no row          -> CHARGING; the worker charges, then SUCCEEDED or FAILED
 //   cancellation, no row         -> SKIPPED; a later reservation charges nothing
 //   cancellation while CHARGING  -> cancel_requested; the charge, once it succeeds, is refunded
-//   cancellation after SUCCEEDED -> REFUNDING, refund outside the lock, then REFUNDED
+//   cancellation after SUCCEEDED -> REFUNDING; the worker refunds, then REFUNDED
 //
-// A message is marked handled in the inbox only when its work is complete. A crash in the middle
-// leaves the row in CHARGING or REFUNDING and the message unclaimed, so its redelivery resumes
-// the step; the provider is idempotent per order, so a repeated call charges or refunds once.
+// A worker takes a row with a lease and writes the outcome under the same per-order lock, only if
+// the row still waits for that call. A failed call keeps the row leased until its next attempt; a
+// worker that dies mid-call leaves a lease that runs out, and another worker repeats the call. The
+// provider is idempotent per order, so a repeated call charges or refunds once.
 @Injectable()
 export class Payments {
   constructor(
@@ -41,109 +46,131 @@ export class Payments {
   async handle(event: AnyEnvelope): Promise<void> {
     if (event.name === 'InventoryReserved@1') {
       const { orderId, customerId, totalCents } = event.payload
-      const next = await this.locked(event.id, orderId, async (tx, row) => {
+      await this.record(event.id, orderId, async (tx, row) => {
         if (!row) {
           await tx.$executeRaw`
-            INSERT INTO payment (order_id, status, amount_cents) VALUES (${orderId}::uuid, 'CHARGING', ${totalCents})`
-          return { do: 'charge' }
+            INSERT INTO payment (order_id, status, amount_cents, customer_id)
+            VALUES (${orderId}::uuid, 'CHARGING', ${totalCents}, ${customerId})`
+        } else if (row.status === 'CHARGING' && row.customer_id === null) {
+          // Started by v0.2, which kept the customer only in the event.
+          await tx.$executeRaw`UPDATE payment SET customer_id = ${customerId} WHERE order_id = ${orderId}::uuid`
         }
-        return resume(row)
       })
-      if (next.do === 'charge') {
-        const result = await this.provider.charge(orderId, customerId, totalCents)
-        const after = await this.locked(event.id, orderId, async (tx, row) => {
-          if (row?.status !== 'CHARGING') return row ? resume(row) : { do: 'done' }
-          if (result.status === 'declined') {
-            await tx.$executeRaw`
-              UPDATE payment SET status = 'FAILED', updated_at = now() WHERE order_id = ${orderId}::uuid`
-            await appendToOutbox(tx, TOPICS.payments, [
-              createEvent('PaymentFailed@1', 'payments', { orderId, reason: 'declined' }),
-            ])
-            return { do: 'done' }
-          }
-          const status = row.cancel_requested ? 'REFUNDING' : 'SUCCEEDED'
-          await tx.$executeRaw`
-            UPDATE payment SET status = ${status}::"PaymentStatus", payment_id = ${result.paymentId}::uuid,
-              updated_at = now()
-            WHERE order_id = ${orderId}::uuid`
-          await appendToOutbox(tx, TOPICS.payments, [
-            createEvent('PaymentSucceeded@1', 'payments', {
-              orderId,
-              paymentId: result.paymentId,
-              amountCents: row.amount_cents,
-            }),
-          ])
-          return row.cancel_requested ? { do: 'refund', paymentId: result.paymentId } : { do: 'done' }
-        })
-        if (after.do === 'refund') await this.refund(event.id, orderId, after.paymentId)
-      } else if (next.do === 'refund') {
-        await this.refund(event.id, orderId, next.paymentId)
-      }
     } else if (event.name === 'OrderCancelled@1') {
       const { orderId } = event.payload
-      const next = await this.locked(event.id, orderId, async (tx, row) => {
+      await this.record(event.id, orderId, async (tx, row) => {
         if (!row) {
           await tx.$executeRaw`
             INSERT INTO payment (order_id, status, amount_cents) VALUES (${orderId}::uuid, 'SKIPPED', 0)`
-          return { do: 'done' }
-        }
-        if (row.status === 'CHARGING') {
+        } else if (row.status === 'CHARGING') {
           await tx.$executeRaw`
             UPDATE payment SET cancel_requested = true, updated_at = now() WHERE order_id = ${orderId}::uuid`
-          return { do: 'done' }
-        }
-        if (row.status === 'SUCCEEDED' && row.payment_id) {
+        } else if (row.status === 'SUCCEEDED') {
           await tx.$executeRaw`
-            UPDATE payment SET status = 'REFUNDING', updated_at = now() WHERE order_id = ${orderId}::uuid`
-          return { do: 'refund', paymentId: row.payment_id }
+            UPDATE payment SET status = 'REFUNDING', lease_until = NULL, updated_at = now()
+            WHERE order_id = ${orderId}::uuid`
         }
-        return resume(row)
       })
-      if (next.do === 'refund') await this.refund(event.id, orderId, next.paymentId)
     }
   }
 
-  private async refund(messageId: string, orderId: string, paymentId: string): Promise<void> {
-    await this.provider.refund(paymentId)
-    await this.locked(messageId, orderId, async (tx, row) => {
-      if (row?.status !== 'REFUNDING') return { do: 'done' }
-      await tx.$executeRaw`
-        UPDATE payment SET status = 'REFUNDED', updated_at = now() WHERE order_id = ${orderId}::uuid`
+  // Takes up to `limit` rows that wait for a provider call and are not leased, oldest due first.
+  async claim(limit: number, leaseMs: number): Promise<PaymentRow[]> {
+    return this.db.$queryRaw<PaymentRow[]>`
+      UPDATE payment SET lease_until = now() + make_interval(secs => ${leaseMs / 1000}), attempts = attempts + 1
+      WHERE order_id IN (
+        SELECT order_id FROM payment
+        WHERE status IN ('CHARGING', 'REFUNDING') AND (lease_until IS NULL OR lease_until < now())
+          AND (status = 'REFUNDING' OR customer_id IS NOT NULL)
+        ORDER BY lease_until NULLS FIRST, order_id
+        LIMIT ${limit}
+        FOR UPDATE SKIP LOCKED)
+      RETURNING order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts`
+  }
+
+  // Makes the provider call a claimed row waits for and records the outcome. A failure moves the
+  // lease to the next attempt: `retryMs` after the first failure, doubling up to a minute.
+  async settle(row: PaymentRow, retryMs = 1_000): Promise<void> {
+    try {
+      if (row.status === 'CHARGING') await this.charge(row)
+      else if (row.payment_id) await this.refund(row.order_id, row.payment_id)
+    } catch (error) {
+      const delay = Math.min(retryMs * 2 ** Math.max(row.attempts - 1, 0), MAX_RETRY_MS)
+      await this.db.$executeRaw`
+        UPDATE payment SET lease_until = now() + make_interval(secs => ${delay / 1000})
+        WHERE order_id = ${row.order_id}::uuid AND status IN ('CHARGING', 'REFUNDING')`
+      throw error
+    }
+  }
+
+  private async charge(row: PaymentRow): Promise<void> {
+    const orderId = row.order_id
+    const result = await this.provider.charge(orderId, row.customer_id ?? '', row.amount_cents)
+    const refund = await this.locked(orderId, async (tx, current) => {
+      if (current?.status !== 'CHARGING') return null
+      if (result.status === 'declined') {
+        await tx.$executeRaw`
+          UPDATE payment SET status = 'FAILED', lease_until = NULL, updated_at = now() WHERE order_id = ${orderId}::uuid`
+        await appendToOutbox(tx, TOPICS.payments, [
+          createEvent('PaymentFailed@1', 'payments', { orderId, reason: 'declined' }),
+        ])
+        return null
+      }
+      if (current.cancel_requested) {
+        // The lease stays: this worker refunds right away, and if it fails or the pod dies, the
+        // row stays REFUNDING for the next attempt.
+        await tx.$executeRaw`
+          UPDATE payment SET status = 'REFUNDING', payment_id = ${result.paymentId}::uuid, updated_at = now()
+          WHERE order_id = ${orderId}::uuid`
+      } else {
+        await tx.$executeRaw`
+          UPDATE payment SET status = 'SUCCEEDED', payment_id = ${result.paymentId}::uuid, lease_until = NULL,
+            updated_at = now()
+          WHERE order_id = ${orderId}::uuid`
+      }
       await appendToOutbox(tx, TOPICS.payments, [
-        createEvent('PaymentRefunded@1', 'payments', { orderId, paymentId, amountCents: row.amount_cents }),
+        createEvent('PaymentSucceeded@1', 'payments', {
+          orderId,
+          paymentId: result.paymentId,
+          amountCents: current.amount_cents,
+        }),
       ])
-      return { do: 'done' }
+      return current.cancel_requested ? result.paymentId : null
+    })
+    if (refund) await this.refund(orderId, refund)
+  }
+
+  private async refund(orderId: string, paymentId: string): Promise<void> {
+    await this.provider.refund(paymentId)
+    await this.locked(orderId, async (tx, current) => {
+      if (current?.status !== 'REFUNDING') return
+      await tx.$executeRaw`
+        UPDATE payment SET status = 'REFUNDED', lease_until = NULL, updated_at = now() WHERE order_id = ${orderId}::uuid`
+      await appendToOutbox(tx, TOPICS.payments, [
+        createEvent('PaymentRefunded@1', 'payments', { orderId, paymentId, amountCents: current.amount_cents }),
+      ])
     })
   }
 
-  // Runs one short step under the per-order lock. A step that finishes the message's work claims
-  // it in the inbox in the same transaction; a message already claimed changes nothing.
-  private async locked(
+  // A handler step: claims the message in the inbox in the same transaction, so a redelivered
+  // message changes nothing.
+  private record(
     messageId: string,
     orderId: string,
-    step: (tx: SqlClient, row: PaymentRow | undefined) => Promise<Next>,
-  ): Promise<Next> {
-    return inTransaction(this.db)(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderId}))`
-      const [handled] = await tx.$queryRaw<{ found: number }[]>`
-        SELECT 1 AS found FROM inbox_message WHERE consumer = ${PAYMENTS_CONSUMER} AND message_id = ${messageId}::uuid`
-      if (handled) return { do: 'done' }
-      const [row] = await tx.$queryRaw<PaymentRow[]>`
-        SELECT status, payment_id, amount_cents, cancel_requested FROM payment WHERE order_id = ${orderId}::uuid`
-      const next = await step(tx, row)
-      if (next.do === 'done') {
-        await tx.$executeRaw`
-          INSERT INTO inbox_message (consumer, message_id) VALUES (${PAYMENTS_CONSUMER}, ${messageId}::uuid)
-          ON CONFLICT DO NOTHING`
-      }
-      return next
+    step: (tx: SqlClient, row: PaymentRow | undefined) => Promise<void>,
+  ): Promise<void> {
+    return this.locked(orderId, async (tx, row) => {
+      if (await claimInbox(tx, PAYMENTS_CONSUMER, messageId)) await step(tx, row)
     })
   }
-}
 
-// Picks up a step that a crashed or concurrent handler left unfinished.
-function resume(row: PaymentRow): Next {
-  if (row.status === 'CHARGING') return { do: 'charge' }
-  if (row.status === 'REFUNDING' && row.payment_id) return { do: 'refund', paymentId: row.payment_id }
-  return { do: 'done' }
+  private locked<T>(orderId: string, step: (tx: SqlClient, row: PaymentRow | undefined) => Promise<T>): Promise<T> {
+    return inTransaction(this.db)(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orderId}))`
+      const [row] = await tx.$queryRaw<PaymentRow[]>`
+        SELECT order_id, status, payment_id, amount_cents, customer_id, cancel_requested, attempts
+        FROM payment WHERE order_id = ${orderId}::uuid`
+      return step(tx, row)
+    })
+  }
 }

@@ -19,18 +19,36 @@ enum PaymentStatus {
 
 // One row per order, whichever event arrives first: a charge, a decline, or a cancellation that
 // came before the charge (then SKIPPED, and a later reservation event is not charged). CHARGING and
-// REFUNDING mark a provider call in flight; see src/payments.ts.
+// REFUNDING mark a provider call that the worker still has to make; see src/payments.ts.
 model Payment {
   orderId         String        @id @map("order_id") @db.Uuid
   paymentId       String?       @unique @map("payment_id") @db.Uuid
   status          PaymentStatus
   amountCents     Int           @map("amount_cents")
+  customerId      String?       @map("customer_id")
   // A cancellation arrived while the charge was in flight: refund it once it succeeds.
   cancelRequested Boolean       @default(false) @map("cancel_requested")
+  // Provider calls made so far, and until when the row is taken by a worker or waits for its retry.
+  attempts        Int           @default(0)
+  leaseUntil      DateTime?     @map("lease_until") @db.Timestamptz(3)
   createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(3)
 
+  // Migration 0003 also indexes lease_until for the CHARGING and REFUNDING rows only, a partial
+  // index that the schema language cannot express.
   @@map("payment")
+}
+
+// The fake provider's own records: the idempotency store a real card processor keeps on its side.
+model FakeProviderCharge {
+  idempotencyKey String    @id @map("idempotency_key")
+  paymentId      String    @unique @map("payment_id") @db.Uuid
+  status         String
+  amountCents    Int       @map("amount_cents")
+  refundedAt     DateTime? @map("refunded_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("fake_provider_charge")
 }
 
 // Written in the same transaction as the business change; the relay publishes it to Kafka.

@@ -20,7 +20,8 @@ export class AppModule implements OnApplicationShutdown {
         { provide: DB, useFactory: () => createDb(config.DATABASE_URL) },
         {
           provide: PAYMENT_PROVIDER,
-          useValue: new FakePaymentProvider(config.PAYMENT_LATENCY_MS, config.PAYMENT_SLOW_MS),
+          useFactory: (db: Db) => new FakePaymentProvider(db, config.PAYMENT_LATENCY_MS, config.PAYMENT_SLOW_MS),
+          inject: [DB],
         },
         Payments,
         PaymentsEvents,
