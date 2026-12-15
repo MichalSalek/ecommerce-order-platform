@@ -2,7 +2,7 @@
 
 **English** | [Polski](README.pl.md)
 
-> **Work in progress.** Two of the four planned stages are done: the event-driven core (v0.1.0) and the Kubernetes deployment (v0.2.0). The third is under way: tracing, metrics, alerts and dashboards are in, load tests are left. The fourth brings a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
+> **Work in progress.** Three of the four planned stages are done: the event-driven core (v0.1.0), the Kubernetes deployment (v0.2.0) and observability with a flash-sale limit (v0.3.0). Recorded load experiments come next. The fourth stage brings a GraphQL API, an e-mail queue on RabbitMQ and a web panel.
 
 An event-driven order backend for an online shop, built as three NestJS services that talk through Kafka. A customer places an order, the inventory service reserves stock, the payments service charges the card, and the order ends up confirmed, rejected or cancelled with its stock returned. The interesting part is what happens when things go wrong: a message delivered twice, a service that crashes between two writes, a payment that arrives after the order has timed out, or fifty buyers competing for the last ten units.
 
@@ -90,6 +90,16 @@ The APIs are documented with OpenAPI at `http://localhost:3001/docs` (orders), `
 A customer id starting with `declined` gets a declined card, and one starting with `slow` gets a payment that takes longer than the order timeout (5 seconds in the Compose stack). If a port is taken, move it, for example `ORDERS_PORT=3011 docker compose up --build --detach --wait` and `ORDERS_URL=http://localhost:3011 npm run demo` (also `INVENTORY_PORT`, `PAYMENTS_PORT`).
 
 `GET /health` reports ready only when the database answers and the service's Kafka consumer has been given its partitions since start; `GET /health/live` only says the process is up ([`HealthController`](apps/orders/src/health.controller.ts), [tests](apps/orders/src/health.controller.spec.ts)). Without that distinction a fresh instance takes orders while nobody listens for their replies, and in the Compose stack those orders time out. Readiness does not follow a later broker outage: the client reconnects by itself, and taking the HTTP API out of rotation on every rebalance would do more harm.
+
+### Load test and consistency check
+
+```bash
+k6 run -e BASE_URL=http://localhost:3001 -e INVENTORY_URL=http://localhost:3002 \
+  -e RATE=50 -e DURATION=30s -e SALE=100 -e STOCK=1000 load/orders.js
+node scripts/check-consistency.ts --since <time the run started>
+```
+
+[`load/orders.js`](load/orders.js) is a [k6](https://k6.io/) script with an open model: buyers arrive at a set rate whether or not the system keeps up, as on a sale day, so an overloaded system shows up as latency and dropped arrivals instead of quietly fewer requests. `SALE` opens a flash-sale limit, `0` runs without one. [`check-consistency.ts`](scripts/check-consistency.ts) then reads the three databases of the Compose stack and checks [the invariants](scripts/consistency.ts) once every order has settled: no order half way, a confirmed order has committed stock and exactly the charge the provider kept, a cancelled or rejected one has its stock, money and flash-sale units back, and every outbox is empty. Measured runs with numbers come with the next step.
 
 ## Run it on Kubernetes
 
@@ -313,7 +323,7 @@ I designed the flow, the failure cases and the tests that decide whether a chang
 
 ## Next
 
-k6 load tests with recorded numbers, then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
+Recorded load experiments (the limit on and off, consumers scaled out, an upgrade and a killed consumer under load) and Kafka's newer consumer group protocol (KIP-848), then a GraphQL API with live order status, an e-mail queue on RabbitMQ and a small Next.js panel.
 
 ## License
 

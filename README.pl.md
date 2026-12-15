@@ -2,7 +2,7 @@
 
 [English](README.md) | **Polski**
 
-> **Projekt w toku.** Gotowe są dwa z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0) i wdrożenie na Kubernetes (v0.2.0). Trzeci trwa: śledzenie, metryki, alerty i dashboardy już działają, zostały jeszcze testy obciążeniowe. Czwarty etap to API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
+> **Projekt w toku.** Gotowe są trzy z czterech zaplanowanych etapów: rdzeń oparty na zdarzeniach (v0.1.0), wdrożenie na Kubernetes (v0.2.0) oraz obserwowalność z limitem sztuk w wyprzedaży (v0.3.0). Następne będą zapisane eksperymenty obciążeniowe. Czwarty etap to API GraphQL, kolejka e-maili na RabbitMQ i panel webowy.
 
 Backend zamówień sklepu internetowego oparty na zdarzeniach: trzy usługi w NestJS, które komunikują się przez Kafkę. Klient składa zamówienie, usługa magazynu rezerwuje towar, usługa płatności obciąża kartę, a zamówienie kończy się potwierdzeniem, odrzuceniem albo anulowaniem ze zwrotem towaru na stan. Najciekawsze jest to, co dzieje się, gdy coś pójdzie nie tak: wiadomość dociera dwa razy, usługa pada między dwoma zapisami, płatność przychodzi po upływie czasu na zamówienie albo pięćdziesięciu kupujących walczy o ostatnie dziesięć sztuk.
 
@@ -69,6 +69,16 @@ Dokumentacja API w OpenAPI jest pod `http://localhost:3001/docs` (orders), `:300
 Klient o id zaczynającym się od `declined` ma odrzuconą kartę, a klient o id zaczynającym się od `slow` ma płatność trwającą dłużej niż czas na zamówienie (w stosie Compose 5 sekund). Jeśli port jest zajęty, można ustawić inny, na przykład `ORDERS_PORT=3011 docker compose up --build --detach --wait` i `ORDERS_URL=http://localhost:3011 npm run demo` (analogicznie `INVENTORY_PORT` i `PAYMENTS_PORT`).
 
 `GET /health` zgłasza gotowość dopiero wtedy, gdy baza odpowiada, a konsument Kafki w usłudze dostał od startu swoje partycje. `GET /health/live` mówi tylko, że proces działa ([`HealthController`](apps/orders/src/health.controller.ts), [testy](apps/orders/src/health.controller.spec.ts)). Bez tego rozróżnienia świeżo uruchomiona instancja przyjmuje zamówienia, choć nikt jeszcze nie słucha odpowiedzi na nie, i w stosie Compose takie zamówienia kończą się przekroczeniem czasu. Endpoint gotowości nie reaguje na późniejszą awarię brokera: klient sam łączy się ponownie, a wyłączanie API HTTP z ruchu przy każdym rebalansie szkodziłoby bardziej.
+
+### Test obciążeniowy i sprawdzenie spójności
+
+```bash
+k6 run -e BASE_URL=http://localhost:3001 -e INVENTORY_URL=http://localhost:3002 \
+  -e RATE=50 -e DURATION=30s -e SALE=100 -e STOCK=1000 load/orders.js
+node scripts/check-consistency.ts --since <czas startu testu>
+```
+
+[`load/orders.js`](load/orders.js) to skrypt [k6](https://k6.io/) w modelu otwartym: kupujący przychodzą w zadanym tempie bez względu na to, czy system nadąża, jak w dniu wyprzedaży. Przeciążenie widać więc jako rosnące opóźnienia i porzucone wejścia, a nie jako po cichu mniejszą liczbę żądań. `SALE` otwiera limit sztuk w wyprzedaży, `0` uruchamia test bez limitu. [`check-consistency.ts`](scripts/check-consistency.ts) czyta potem trzy bazy stosu Compose i po rozliczeniu wszystkich zamówień sprawdza [niezmienniki](scripts/consistency.ts): żadne zamówienie nie utknęło w połowie, potwierdzone ma zatwierdzoną rezerwację i dokładnie tę płatność, którą zatrzymał operator, anulowane albo odrzucone ma zwrócony towar, pieniądze i sztuki z wyprzedaży, a wszystkie outboxy są puste. Pomiary z liczbami dojdą w następnym kroku.
 
 ## Uruchomienie na Kubernetesie
 
@@ -292,7 +302,7 @@ Zaprojektowałem przebieg, przypadki awarii i testy, które rozstrzygają, czy z
 
 ## Dalej
 
-Następne będą testy obciążeniowe w k6 z zapisanymi wynikami, a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
+Następne będą zapisane eksperymenty obciążeniowe (wyprzedaż z limitem i bez, więcej konsumentów, aktualizacja i zabity konsument pod obciążeniem) oraz nowszy protokół grup konsumentów w Kafce (KIP-848), a na końcu API GraphQL ze statusem zamówienia na żywo, kolejka e-maili na RabbitMQ i mały panel w Next.js.
 
 ## Licencja
 
