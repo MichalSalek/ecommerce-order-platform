@@ -12,6 +12,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # A test run that hangs stops here instead of at GitHub's six-hour limit; it takes under 3 minutes.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +38,7 @@ jobs:
   # alert rules parse and pass their unit tests, the dashboards are valid JSON.
   deploy-config:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       PROMETHEUS: quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
     steps:
@@ -59,6 +62,7 @@ jobs:
   demo:
     needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,6 +81,7 @@ jobs:
   images:
     needs: [check, demo]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Pushes of one image and ref run one at a time, newest last, so the main tag ends on the
     # newest build. The group names the image: legs of one run sharing a group would cancel
     # each other, since a group keeps only one pending job.
