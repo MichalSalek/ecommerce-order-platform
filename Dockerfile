@@ -3,9 +3,13 @@
 #   docker build --target migrate .                          Prisma CLI and every service's migrations
 # Debian rather than Alpine: the Kafka client ships a prebuilt librdkafka for glibc.
 FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS base
+# CI passes the day here, so this upgrade and every layer built on it are rebuilt at least once a
+# day and Debian security fixes reach the images. A cache filter on this stage alone is not enough:
+# it re-runs the upgrade, but later stages still take cached layers that carry the old system.
+ARG SYSTEM_UPGRADE_DAY=unset
 # Prisma picks its migration engine by the OpenSSL it finds at install time, so install and
 # runtime stages must agree.
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl \
+RUN echo "system upgrade of $SYSTEM_UPGRADE_DAY" && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl \
   && rm -rf /var/lib/apt/lists/*
 
 FROM base AS deps
