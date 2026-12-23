@@ -4,7 +4,7 @@ import { createEvent, TOPICS } from '@eop/contracts'
 import { appendToOutbox, wakeRelays } from '@eop/outbox'
 import { currentTraceparent, metrics } from '@eop/telemetry'
 import { CONFIG, type OrdersConfig } from './config.js'
-import { DB, type Db } from './db.js'
+import { DB, type Db, LIMITS } from './db.js'
 import { FlashSales, SoldOut, soldOutResponse } from './flash-sales.js'
 import { Prisma } from './generated/prisma/client.js'
 import { SOLD_OUT_HINT, type SoldOutHint } from './sold-out-hint.js'
@@ -88,7 +88,7 @@ export class OrdersService {
           id,
           items.filter((i) => onSale.includes(i.sku)),
         )
-      })
+      }, LIMITS)
       wakeRelays()
     } catch (error) {
       if (error instanceof SoldOut) {

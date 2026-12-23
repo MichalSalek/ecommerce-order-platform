@@ -265,6 +265,7 @@ describe('order saga across three services', () => {
     const accepted = results.filter((r) => r.status === 201)
     const refused = results.filter((r) => r.status === 409)
     expect(accepted).toHaveLength(100)
+    expect(results.filter((r) => r.status !== 409 && r.status !== 201)).toEqual([])
     expect(refused).toHaveLength(400)
     expect(refused.every((r) => r.body.code === 'sold_out')).toBe(true)
     expect(await ordersOf('brass-lamp')).toBe(100)

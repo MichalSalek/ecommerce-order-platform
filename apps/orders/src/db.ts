@@ -10,5 +10,6 @@ export function createDb(url: string): Db {
 }
 
 // Short transactions only; the generous limits cover a burst of contended rows in a flash sale.
-export const inTransaction = (db: Db): RunInTransaction =>
-  wakingRelays((fn) => db.$transaction((tx) => fn(tx), { maxWait: 10_000, timeout: 15_000 }))
+// Prisma's own limit for a free connection is two seconds, which turned buyers in a crowd away.
+export const LIMITS = { maxWait: 10_000, timeout: 15_000 }
+export const inTransaction = (db: Db): RunInTransaction => wakingRelays((fn) => db.$transaction((tx) => fn(tx), LIMITS))
