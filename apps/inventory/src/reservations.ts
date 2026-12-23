@@ -37,10 +37,11 @@ export class Reservations {
   // UPDATE: PostgreSQL locks the stock row, re-checks `available >= quantity` against the committed
   // value and either decrements it or touches nothing. No read-then-write gap, so two buyers can
   // never both take the last unit. Lines are locked in SKU order, so two orders that share
-  // products cannot deadlock each other.
+  // products cannot deadlock each other. The order is by code unit, not localeCompare: it has to be the
+  // same in every process that takes stock, whatever its locale and whatever language it is written in.
   async reserve(event: Envelope<'OrderPlaced@1'>): Promise<'reserved' | 'rejected' | 'duplicate'> {
     const { orderId, customerId, totalCents } = event.payload
-    const items = [...event.payload.items].sort((a, b) => a.sku.localeCompare(b.sku))
+    const items = [...event.payload.items].sort((a, b) => (a.sku < b.sku ? -1 : a.sku > b.sku ? 1 : 0))
     const run = inTransaction(this.db)
     try {
       return await run(async (tx) => {
