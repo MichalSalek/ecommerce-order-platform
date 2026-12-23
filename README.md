@@ -146,11 +146,11 @@ flowchart LR
 
 **What usually happens:** a handler saves the order and then publishes an event. If the process dies between the two, the database says "placed" and no other service ever hears about it. Publishing first has the opposite problem.
 
-**What happens here:** the event is written to an `outbox_event` table in the same transaction as the order ([`appendToOutbox`](packages/outbox/src/outbox.ts)). A relay in the same service reads unpublished rows in insert order, publishes them and marks them sent ([`OutboxRelay`](packages/outbox/src/relay.ts)). A transaction-scoped advisory lock lets one relay per database work at a time, so events of one order cannot overtake each other even with several instances running.
+**What happens here:** the event is written to an `outbox_event` table in the same transaction as the order ([`appendToOutbox`](packages/outbox/src/outbox.ts)). A relay in the same service reads unpublished rows in insert order, publishes them and marks them sent ([`OutboxRelay`](packages/outbox/src/relay.ts)). It looks as soon as this process has committed an event, and every 100 ms in case another process left one behind. A transaction-scoped advisory lock lets one relay per database work at a time, so events of one order cannot overtake each other even with several instances running.
 
 **What it gives:** no lost events. The price is that an event can be published twice: if the process dies after Kafka accepted a batch but before the commit, the batch goes out again. [This test](test/outbox-and-dead-letters.int-spec.ts) makes the relay fail at exactly that point.
 
-NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)); I wrote this one by hand to show the mechanism, and polling keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the polling delay and the extra queries.
+NestJS ships a transactional outbox package ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)); I wrote this one by hand to show the mechanism, and a table with a poll keeps the moving parts few. With a higher event rate I would move to change data capture (Debezium reading the PostgreSQL log), which removes the extra queries.
 
 ### Receiving a message twice
 

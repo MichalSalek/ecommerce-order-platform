@@ -125,11 +125,11 @@ flowchart LR
 
 **Jak zwykle bywa:** kod zapisuje zamówienie, a potem publikuje zdarzenie. Jeśli proces padnie między tymi krokami, baza mówi „złożone”, a żadna inna usługa się o tym nie dowie. Publikacja przed zapisem ma odwrotny problem.
 
-**Jak jest tutaj:** zdarzenie trafia do tabeli `outbox_event` w tej samej transakcji co zamówienie ([`appendToOutbox`](packages/outbox/src/outbox.ts)). Relay w tej samej usłudze czyta nieopublikowane wiersze w kolejności zapisu, publikuje je i oznacza jako wysłane ([`OutboxRelay`](packages/outbox/src/relay.ts)). Blokada doradcza na czas transakcji (advisory lock) sprawia, że w danej bazie pracuje naraz tylko jeden relay, więc zdarzenia jednego zamówienia nie wyprzedzają się nawet przy kilku instancjach.
+**Jak jest tutaj:** zdarzenie trafia do tabeli `outbox_event` w tej samej transakcji co zamówienie ([`appendToOutbox`](packages/outbox/src/outbox.ts)). Relay w tej samej usłudze czyta nieopublikowane wiersze w kolejności zapisu, publikuje je i oznacza jako wysłane ([`OutboxRelay`](packages/outbox/src/relay.ts)). Zagląda do tabeli zaraz po tym, jak jego proces zatwierdzi zdarzenie, a także co 100 ms, na wypadek gdyby zdarzenie zostawił inny proces. Blokada doradcza na czas transakcji (advisory lock) sprawia, że w danej bazie pracuje naraz tylko jeden relay, więc zdarzenia jednego zamówienia nie wyprzedzają się nawet przy kilku instancjach.
 
 **Co to daje:** żadne zdarzenie nie ginie. Ceną jest to, że zdarzenie może zostać opublikowane dwa razy: jeśli proces padnie po tym, jak Kafka przyjęła paczkę, ale przed commitem, paczka wyjdzie ponownie. [Ten test](test/outbox-and-dead-letters.int-spec.ts) symuluje awarię relaya dokładnie w tym miejscu.
 
-NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)). Ten napisałem ręcznie, żeby pokazać mechanizm, a polling ogranicza liczbę ruchomych części. Przy większej liczbie zdarzeń przeszedłbym na change data capture (Debezium czytający log PostgreSQL), które usuwa opóźnienie pollingu i dodatkowe zapytania.
+NestJS ma własny pakiet do transactional outbox ([`@nestjs/outbox`](https://www.npmjs.com/package/@nestjs/outbox)). Ten napisałem ręcznie, żeby pokazać mechanizm, a tabela z pollingiem ogranicza liczbę ruchomych części. Przy większej liczbie zdarzeń przeszedłbym na change data capture (Debezium czytający log PostgreSQL), które usuwa dodatkowe zapytania.
 
 ### Ta sama wiadomość dwa razy
 

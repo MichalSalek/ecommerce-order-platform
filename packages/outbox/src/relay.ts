@@ -22,13 +22,23 @@ interface OutboxRow {
 // relays with SKIP LOCKED would be faster but could publish two events of one order out of order.
 const RELAY_LOCK = 72_401
 
+const running = new Set<OutboxRelay>()
+
+// Call it after a commit that wrote an event: the relays of this process look at the table at once
+// instead of after their pause. A relay in another instance may hold the lock at that moment, and a
+// process may die right after the commit, so the polling stays; this only makes the common case fast.
+export function wakeRelays(): void {
+  for (const relay of running) relay.wake()
+}
+
 export class OutboxRelay {
   private readonly logger = new Logger(OutboxRelay.name)
   private readonly batchSize: number
   private readonly pollMs: number
-  private timer: NodeJS.Timeout | undefined
-  private running: Promise<void> | undefined
+  private loop: Promise<void> | undefined
   private stopped = true
+  private woken = false
+  private endPause: (() => void) | undefined
 
   constructor(
     private readonly transaction: RunInTransaction,
@@ -65,23 +75,50 @@ export class OutboxRelay {
 
   start(): void {
     this.stopped = false
-    const tick = async () => {
-      if (this.stopped) return
-      let published = 0
-      try {
-        published = await this.relayOnce()
-      } catch (error) {
-        this.logger.error(`relay failed: ${String(error)}`)
-      }
-      if (!this.stopped) this.timer = setTimeout(() => void (this.running = tick()), published > 0 ? 0 : this.pollMs)
-    }
-    this.running = tick()
+    running.add(this)
+    this.loop = this.run()
+  }
+
+  wake(): void {
+    this.woken = true
+    this.endPause?.()
   }
 
   async stop(): Promise<void> {
     this.stopped = true
-    if (this.timer) clearTimeout(this.timer)
-    await this.running
+    running.delete(this)
+    this.endPause?.()
+    await this.loop
+  }
+
+  // Without a pause while there is something to publish. A wake-up during a poll counts too: that
+  // poll may have read the table before the commit.
+  private async run(): Promise<void> {
+    while (!this.stopped) {
+      this.woken = false
+      try {
+        if ((await this.relayOnce()) > 0 || this.woken) continue
+      } catch (error) {
+        this.logger.error(`relay failed: ${String(error)}`)
+        // With the broker or the database away, every new event would otherwise start the next attempt.
+        await this.pause(false)
+        continue
+      }
+      await this.pause(true)
+    }
+  }
+
+  private async pause(untilWoken: boolean): Promise<void> {
+    if (this.stopped) return
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, this.pollMs)
+      this.endPause = () => {
+        if (!untilWoken && !this.stopped) return
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+    this.endPause = undefined
   }
 }
 

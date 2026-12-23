@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { ConflictException, Inject, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common'
 import { createEvent, TOPICS } from '@eop/contracts'
-import { appendToOutbox } from '@eop/outbox'
+import { appendToOutbox, wakeRelays } from '@eop/outbox'
 import { currentTraceparent, metrics } from '@eop/telemetry'
 import { CONFIG, type OrdersConfig } from './config.js'
 import { DB, type Db } from './db.js'
@@ -89,6 +89,7 @@ export class OrdersService {
           items.filter((i) => onSale.includes(i.sku)),
         )
       })
+      wakeRelays()
     } catch (error) {
       if (error instanceof SoldOut) {
         metrics.saleSoldOut.inc({ source: 'database' })
